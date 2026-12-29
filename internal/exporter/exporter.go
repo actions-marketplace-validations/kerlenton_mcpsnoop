@@ -8,17 +8,19 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/kerlenton/mcpsnoop/internal/jsonwire"
 	"github.com/kerlenton/mcpsnoop/internal/paths"
 	"github.com/kerlenton/mcpsnoop/internal/proxy"
 	"github.com/kerlenton/mcpsnoop/internal/store"
+	"github.com/kerlenton/mcpsnoop/internal/wiretext"
 )
 
 type Format string
@@ -142,35 +144,73 @@ type ToolSummaryExport struct {
 	Definitions  *ToolListCostExport `json:"definitions,omitempty"`
 	Tools        []ToolStatsExport   `json:"tools"`
 	SlowestCalls []SlowCallExport    `json:"slowest_calls"`
+	// Duplicates are the tool calls sent again with the same arguments before the
+	// client could know what became of the first attempt, the ones check
+	// --fail-on duplicate reports.
+	Duplicates []DuplicateExport `json:"duplicates,omitempty"`
 }
 
-// ToolListCostExport is the fixed context cost of the advertised tool list. All
-// figures are byte counts; mcpsnoop does not tokenise, so nothing here is or
-// implies a token count.
+// DuplicateExport is one repeated tool call. Seq and ID are the request that
+// repeated it, EarlierSeq and EarlierID the attempt it repeated.
+type DuplicateExport struct {
+	Tool       string `json:"tool"`
+	Seq        uint64 `json:"seq"`
+	ID         string `json:"id"`
+	EarlierSeq uint64 `json:"earlier_seq"`
+	EarlierID  string `json:"earlier_id"`
+	// AfterCancel says the client cancelled the earlier attempt first, and
+	// RanTwice that the server answered both, so the work happened twice as far
+	// as the wire shows. Without it the earlier attempt's outcome is unknown.
+	AfterCancel bool `json:"after_cancel,omitempty"`
+	RanTwice    bool `json:"ran_twice,omitempty"`
+}
+
+func (d DuplicateExport) call() store.DuplicateCall {
+	return store.DuplicateCall{Tool: d.Tool, Seq: d.Seq, ID: d.ID, EarlierSeq: d.EarlierSeq, EarlierID: d.EarlierID,
+		AfterCancel: d.AfterCancel, RanTwice: d.RanTwice}
+}
+
+// ToolListCostExport is the weight of the advertised tool list. Bytes is
+// everything the server sent. ModelBytes is the part the clients measured for
+// it pass on to the model: name, description and inputSchema, without output
+// schemas, icons, annotations, titles or _meta. Which half a reader wants is
+// the reader's question: what the server put on the wire, or what a client
+// gives a model that loads the tool. All figures are byte counts; mcpsnoop
+// does not tokenise, so nothing here is or implies a token count.
 type ToolListCostExport struct {
 	Tools int `json:"tools"`
 	Bytes int `json:"bytes"`
+	// ModelBytes sums the per_tool model_bytes.
+	ModelBytes int `json:"model_bytes"`
 	// Complete is false when tools/list never finished paginating, which makes
-	// Bytes a floor rather than the total.
+	// Bytes and ModelBytes floors rather than totals.
 	Complete bool             `json:"complete"`
 	PerTool  []ToolCostExport `json:"per_tool"`
 }
 
 type ToolCostExport struct {
-	Name             string   `json:"name"`
-	Bytes            int      `json:"bytes"`
+	Name string `json:"name"`
+	// Bytes is the whole definition with insignificant whitespace removed.
+	Bytes int `json:"bytes"`
+	// ModelBytes is the same definition with only name, description and
+	// inputSchema kept.
+	ModelBytes       int      `json:"model_bytes"`
 	DescriptionBytes int      `json:"description_bytes"`
 	SchemaBytes      int      `json:"schema_bytes"`
 	Findings         []string `json:"findings,omitempty"`
+	// AnnotationFindings names how the tool declares its behaviour, by the kinds
+	// mcpsnoop check reports, malformedAnnotations included.
+	AnnotationFindings []string `json:"annotation_findings,omitempty"`
 }
 
 type ToolStatsExport struct {
 	Name  string `json:"name"`
 	Calls int    `json:"calls"`
 	// Errors is the total, and the two below split it. A tool answering isError
-	// is reporting a domain outcome, a server returning a JSON-RPC error is
-	// broken, and a consumer that gates on one of those should not have to guess
-	// which it is looking at. They always sum to Errors.
+	// is reporting a domain outcome, a server returning a JSON-RPC error, or an
+	// HTTP failure answering the call, is broken, and a consumer that gates on one
+	// of those should not have to guess which it is looking at. They always sum to
+	// Errors.
 	Errors         int     `json:"errors"`
 	ProtocolErrors int     `json:"protocol_errors"`
 	ToolErrors     int     `json:"tool_errors"`
@@ -260,6 +300,13 @@ type CallExport struct {
 	// is one the spec leaves to implementations. A sibling rather than a field
 	// inside Error, so the error object stays the wire shape.
 	ErrorName string `json:"error_name,omitempty"`
+	// HTTPStatus is the failed HTTP status that answered the call when no JSON-RPC
+	// answer came with it, a 401 say, which is why a call can read error with no
+	// Error beside it.
+	HTTPStatus int `json:"http_status,omitempty"`
+	// TraceContext is the W3C trace context headers the request's HTTP POST
+	// carried, which a span falls back to when params._meta names no trace.
+	TraceContext *proxy.TraceContext `json:"trace_context,omitempty"`
 }
 
 type EventExport struct {
@@ -272,12 +319,17 @@ type EventExport struct {
 	Warning     string          `json:"warning,omitempty"`
 	Observation string          `json:"observation,omitempty"`
 	Mismatch    bool            `json:"mismatch,omitempty"`
+	// OutputMismatch marks a tools/call result that breaks, or leaves out, the
+	// structuredContent its tool's outputSchema promises.
+	OutputMismatch bool `json:"output_mismatch,omitempty"`
 	// Status is the HTTP status the frame arrived on and AuthChallenge that
 	// response's WWW-Authenticate header, both absent on stdio.
 	Status        int    `json:"http_status,omitempty"`
 	AuthChallenge string `json:"auth_challenge,omitempty"`
 	Truncated     bool   `json:"truncated,omitempty"`
-	Deprecated    string `json:"deprecated,omitempty"`
+	// Abandoned marks the client leaving an HTTP exchange before its answer.
+	Abandoned  bool   `json:"abandoned,omitempty"`
+	Deprecated string `json:"deprecated,omitempty"`
 	// CacheTTLMs is a pointer so an explicit ttlMs of 0, which the spec defines as
 	// immediately stale, stays distinguishable from a server that declared none.
 	CacheTTLMs        *int            `json:"cache_ttl_ms,omitempty"`
@@ -452,6 +504,40 @@ func LoadFileLines(path string) (*store.Store, string, FrameLines, error) {
 	return st, sessionID, lines, nil
 }
 
+// LoadFilesLines reads several logs into one store, as if they were one
+// concatenated capture, and says which file each session came from along with
+// the line of every frame. A session id that two files share is read from both
+// and attributed to the first, which only a copy of the same capture does.
+func LoadFilesLines(paths []string) (*store.Store, map[string]string, FrameLines, error) {
+	st := store.New()
+	files := map[string]string{}
+	lines := make(FrameLines)
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		fileLines := make(FrameLines)
+		_, err = loadInto(st, f, path, proxy.RedactConfig{}, fileLines, func(sessionID string) {
+			if _, ok := files[sessionID]; !ok {
+				files[sessionID] = path
+			}
+		})
+		_ = f.Close()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		// Only the lines of sessions this file owns, so a line always points into
+		// the file the session is attributed to.
+		for ref, line := range fileLines {
+			if files[ref.SessionID] == path {
+				lines[ref] = line
+			}
+		}
+	}
+	return st, files, lines, nil
+}
+
 // FrameRef identifies one captured envelope inside a log. Seq alone would not:
 // it restarts per session, and a concatenated capture holds several.
 type FrameRef struct {
@@ -483,8 +569,20 @@ func Load(r io.Reader, source string) (*store.Store, string, error) {
 // reader, so the callers that do not need it pass nil.
 func load(r io.Reader, source string, redaction proxy.RedactConfig, lines FrameLines) (*store.Store, string, error) {
 	st := store.New()
+	firstSession, err := loadInto(st, r, source, redaction, lines, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	return st, firstSession, nil
+}
+
+// loadInto folds one JSONL envelope stream into st, which may already hold other
+// logs, and returns the first session the stream carried. seen, when set, is
+// told every session id the stream holds, once each.
+func loadInto(st *store.Store, r io.Reader, source string, redaction proxy.RedactConfig, lines FrameLines, seen func(sessionID string)) (string, error) {
 	redactor := proxy.NewRedactor(redaction)
 	var firstSession string
+	sessions := map[string]bool{}
 	var counter *newlineCounter
 	if lines != nil {
 		counter = &newlineCounter{r: r}
@@ -497,10 +595,14 @@ func load(r io.Reader, source string, redaction proxy.RedactConfig, lines FrameL
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, "", fmt.Errorf("%s: invalid JSONL envelope: %w", source, err)
+			return "", fmt.Errorf("%s: invalid JSONL envelope: %w", source, err)
 		}
 		if firstSession == "" {
 			firstSession = env.SessionID
+		}
+		if seen != nil && !sessions[env.SessionID] {
+			sessions[env.SessionID] = true
+			seen(env.SessionID)
 		}
 		if counter != nil {
 			// InputOffset lands just past the envelope's closing brace, so it names
@@ -511,9 +613,9 @@ func load(r io.Reader, source string, redaction proxy.RedactConfig, lines FrameL
 		st.Ingest(redactor.RedactEnvelope(env))
 	}
 	if firstSession == "" {
-		return nil, "", fmt.Errorf("%s: no envelopes found", source)
+		return "", fmt.Errorf("%s: no envelopes found", source)
 	}
-	return st, firstSession, nil
+	return firstSession, nil
 }
 
 // newlineCounter records where every newline fell in the stream, so a decoded
@@ -563,15 +665,7 @@ func (c *newlineCounter) lineAt(offset int64) int {
 }
 
 func Build(st *store.Store, sessionID string) (SessionExport, error) {
-	var header store.SessionHeader
-	found := false
-	for _, h := range st.Sessions() {
-		if h.ID == sessionID {
-			header = h
-			found = true
-			break
-		}
-	}
+	header, found := sessionHeaderOf(st, sessionID)
 	if !found {
 		return SessionExport{}, fmt.Errorf("session %q not found", sessionID)
 	}
@@ -597,40 +691,15 @@ func Build(st *store.Store, sessionID string) (SessionExport, error) {
 	outInteractions := make([]InteractionExport, 0, len(interactions))
 	for _, in := range interactions {
 		byCall[in.CallSeq] = in
-		row := InteractionExport{
-			CallID: in.CallID, Method: in.Method, ToolName: in.ToolName,
-			State:        in.State.String(),
-			RoundTrips:   in.RoundTrips,
-			ServerTimeMS: durationMS(in.ServerTime), ClientTurnaroundMS: durationMS(in.ClientTurnaround),
-			DurationMS: durationMS(in.Duration), StartedAt: in.Start,
-			HopsComplete: in.HopsComplete,
-		}
+		row := interactionExportOf(in)
 		if idx, ok := callIndex[strconv.FormatUint(in.CallSeq, 10)]; ok {
 			row.CallIndex = &idx
-		}
-		for _, h := range in.Hops {
-			hop := HopExport{
-				RequestID: h.RequestID, RequestAt: h.RequestAt,
-				ServerTimeMS: durationMS(h.ServerTime), ClientTurnaroundMS: durationMS(h.ClientTurnaround),
-				Asked: h.Asked, AskedUnknown: h.AskedUnknown, Pending: h.Pending,
-			}
-			if !h.ResponseAt.IsZero() {
-				at := h.ResponseAt
-				hop.ResponseAt = &at
-			}
-			row.Hops = append(row.Hops, hop)
 		}
 		outInteractions = append(outInteractions, row)
 	}
 	for i := range outCalls {
-		in, ok := byCall[calls[i].RequestSeq]
-		if !ok {
-			continue
-		}
-		outCalls[i].RoundTrips = in.RoundTrips
-		if in.ServerTime > 0 || in.RoundTrips > 1 {
-			ms := durationMS(in.ServerTime)
-			outCalls[i].ServerTimeMS = &ms
+		if in, ok := byCall[calls[i].RequestSeq]; ok {
+			applyInteraction(&outCalls[i], in)
 		}
 	}
 
@@ -658,23 +727,8 @@ func Build(st *store.Store, sessionID string) (SessionExport, error) {
 	}
 
 	out := SessionExport{
-		GeneratedAt: time.Now().UTC(),
-		Session: SessionSummary{
-			ID:               header.ID,
-			Label:            header.Label,
-			Transport:        header.Transport,
-			Endpoint:         header.Endpoint,
-			First:            header.First,
-			Last:             header.Last,
-			Requests:         header.Requests,
-			Responses:        header.Responses,
-			Notifications:    header.Notifications,
-			Errors:           header.Errors,
-			Pending:          header.Pending,
-			LateResults:      header.LateResults,
-			MissingFrames:    header.MissingFrames,
-			RetiredExchanges: header.RetiredExchanges,
-		},
+		GeneratedAt:  time.Now().UTC(),
+		Session:      sessionSummaryOf(header),
 		Calls:        outCalls,
 		Events:       outEvents,
 		Elicitations: outElicitations,
@@ -689,17 +743,117 @@ func Build(st *store.Store, sessionID string) (SessionExport, error) {
 	if costs, ok := st.ToolCosts(sessionID); ok {
 		out.Summary.Definitions = exportToolListCost(costs)
 	}
-	if caps, ok := st.Capabilities(sessionID); ok {
-		out.Capabilities = &CapabilitiesExport{
-			ProtocolVersion: caps.ProtocolVersion,
-			ClientInfo:      caps.ClientInfo,
-			ServerInfo:      caps.ServerInfo,
-			Client:          caps.Client,
-			Server:          caps.Server,
-			Instructions:    caps.Instructions,
+	for _, d := range st.Duplicates(sessionID) {
+		out.Summary.Duplicates = append(out.Summary.Duplicates, DuplicateExport{
+			Tool: d.Tool, Seq: d.Seq, ID: d.ID, EarlierSeq: d.EarlierSeq, EarlierID: d.EarlierID,
+			AfterCancel: d.AfterCancel, RanTwice: d.RanTwice,
+		})
+	}
+	out.Capabilities = capabilitiesOf(st, sessionID)
+	return out, nil
+}
+
+// OperationOTLP writes one operation as OTLP JSON, built by the same code as
+// WriteOTLP. The live sink calls it when a response finishes an operation, so a
+// push to a collector and an exported file describe that operation as the same
+// spans with the same ids. It reads one operation from the store rather than
+// building the whole session, because the sink asks once per finished
+// operation and a whole-session build would make every answer cost all of them.
+func OperationOTLP(w io.Writer, st *store.Store, sessionID string, op store.CallView) error {
+	header, found := sessionHeaderOf(st, sessionID)
+	if !found {
+		return fmt.Errorf("session %q not found", sessionID)
+	}
+	data := SessionExport{
+		GeneratedAt:  time.Now().UTC(),
+		Session:      sessionSummaryOf(header),
+		Calls:        []CallExport{exportCall(0, op)},
+		Capabilities: capabilitiesOf(st, sessionID),
+	}
+	if in, ok := st.Interaction(sessionID, op.RequestSeq); ok {
+		zero := 0
+		row := interactionExportOf(in)
+		row.CallIndex = &zero
+		data.Interactions = []InteractionExport{row}
+		applyInteraction(&data.Calls[0], in)
+	}
+	return WriteOTLP(w, data)
+}
+
+func sessionHeaderOf(st *store.Store, sessionID string) (store.SessionHeader, bool) {
+	for _, h := range st.Sessions() {
+		if h.ID == sessionID {
+			return h, true
 		}
 	}
-	return out, nil
+	return store.SessionHeader{}, false
+}
+
+func sessionSummaryOf(header store.SessionHeader) SessionSummary {
+	return SessionSummary{
+		ID:               header.ID,
+		Label:            header.Label,
+		Transport:        header.Transport,
+		Endpoint:         header.Endpoint,
+		First:            header.First,
+		Last:             header.Last,
+		Requests:         header.Requests,
+		Responses:        header.Responses,
+		Notifications:    header.Notifications,
+		Errors:           header.Errors,
+		Pending:          header.Pending,
+		LateResults:      header.LateResults,
+		MissingFrames:    header.MissingFrames,
+		RetiredExchanges: header.RetiredExchanges,
+	}
+}
+
+func capabilitiesOf(st *store.Store, sessionID string) *CapabilitiesExport {
+	caps, ok := st.Capabilities(sessionID)
+	if !ok {
+		return nil
+	}
+	return &CapabilitiesExport{
+		ProtocolVersion: caps.ProtocolVersion,
+		ClientInfo:      caps.ClientInfo,
+		ServerInfo:      caps.ServerInfo,
+		Client:          caps.Client,
+		Server:          caps.Server,
+		Instructions:    caps.Instructions,
+	}
+}
+
+func interactionExportOf(in store.InteractionView) InteractionExport {
+	row := InteractionExport{
+		CallID: in.CallID, Method: in.Method, ToolName: in.ToolName,
+		State:        in.State.String(),
+		RoundTrips:   in.RoundTrips,
+		ServerTimeMS: durationMS(in.ServerTime), ClientTurnaroundMS: durationMS(in.ClientTurnaround),
+		DurationMS: durationMS(in.Duration), StartedAt: in.Start,
+		HopsComplete: in.HopsComplete,
+	}
+	for _, h := range in.Hops {
+		hop := HopExport{
+			RequestID: h.RequestID, RequestAt: h.RequestAt,
+			ServerTimeMS: durationMS(h.ServerTime), ClientTurnaroundMS: durationMS(h.ClientTurnaround),
+			Asked: h.Asked, AskedUnknown: h.AskedUnknown, Pending: h.Pending,
+		}
+		if !h.ResponseAt.IsZero() {
+			at := h.ResponseAt
+			hop.ResponseAt = &at
+		}
+		row.Hops = append(row.Hops, hop)
+	}
+	return row
+}
+
+// applyInteraction gives a call the counts that only its interaction knows.
+func applyInteraction(c *CallExport, in store.InteractionView) {
+	c.RoundTrips = in.RoundTrips
+	if in.ServerTime > 0 || in.RoundTrips > 1 {
+		ms := durationMS(in.ServerTime)
+		c.ServerTimeMS = &ms
+	}
 }
 
 func exportToolSummary(summary store.SessionToolSummary) ToolSummaryExport {
@@ -726,22 +880,29 @@ func exportToolSummary(summary store.SessionToolSummary) ToolSummaryExport {
 
 func exportToolListCost(cost store.ToolListCost) *ToolListCostExport {
 	out := &ToolListCostExport{
-		Tools:    cost.Tools,
-		Bytes:    cost.Bytes,
-		Complete: cost.Complete,
-		PerTool:  make([]ToolCostExport, 0, len(cost.PerTool)),
+		Tools:      cost.Tools,
+		Bytes:      cost.Bytes,
+		ModelBytes: cost.ModelBytes,
+		Complete:   cost.Complete,
+		PerTool:    make([]ToolCostExport, 0, len(cost.PerTool)),
 	}
 	for _, tool := range cost.PerTool {
 		findings := make([]string, 0, len(tool.FindingKinds))
 		for _, kind := range tool.FindingKinds {
 			findings = append(findings, string(kind))
 		}
+		var annotations []string
+		for _, kind := range tool.AnnotationKinds {
+			annotations = append(annotations, string(kind))
+		}
 		out.PerTool = append(out.PerTool, ToolCostExport{
-			Name:             tool.Name,
-			Bytes:            tool.Bytes,
-			DescriptionBytes: tool.DescriptionBytes,
-			SchemaBytes:      tool.SchemaBytes,
-			Findings:         findings,
+			Name:               tool.Name,
+			Bytes:              tool.Bytes,
+			ModelBytes:         tool.ModelBytes,
+			DescriptionBytes:   tool.DescriptionBytes,
+			SchemaBytes:        tool.SchemaBytes,
+			Findings:           findings,
+			AnnotationFindings: annotations,
 		})
 	}
 	return out
@@ -824,6 +985,10 @@ type otlpSpan struct {
 
 type otlpStatus struct {
 	Code string `json:"code"`
+	// Message is the status description. The MCP span convention says it SHOULD
+	// match JSONRPCError.message when the status is ERROR, which is the one place
+	// a reader of the trace learns what the server actually said.
+	Message string `json:"message,omitempty"`
 }
 
 type otlpAttribute struct {
@@ -839,71 +1004,29 @@ type otlpAnyValue struct {
 	// receivers parse it back. Writing a bare number here is the mistake that
 	// makes a payload look right and get rejected at the collector.
 	IntValue *string `json:"intValue,omitempty"`
+	// ArrayValue carries a list, which is what lets a backend filter on one member
+	// of it rather than on a joined string it would have to split.
+	ArrayValue *otlpArrayValue `json:"arrayValue,omitempty"`
+}
+
+type otlpArrayValue struct {
+	Values []otlpAnyValue `json:"values"`
 }
 
 // WriteOTLP writes data using the OTLP JSON encoding.
 func WriteOTLP(w io.Writer, data SessionExport) error {
 	sessionTraceID := otlpID(16, "trace", data.Session.ID)
+	// An interaction names its call by index, and only one that took more than a
+	// single request has hops to render.
+	byCall := make(map[int]*InteractionExport, len(data.Interactions))
+	for i := range data.Interactions {
+		if idx := data.Interactions[i].CallIndex; idx != nil {
+			byCall[*idx] = &data.Interactions[i]
+		}
+	}
 	spans := make([]otlpSpan, 0, len(data.Calls))
-	for _, call := range data.Calls {
-		traceID, parentSpanID, traceState := sessionTraceID, "", ""
-		if propagated, ok := traceContext(call.Params); ok {
-			traceID = propagated.TraceID
-			parentSpanID = propagated.ParentSpanID
-			traceState = propagated.TraceState
-		}
-		end := call.StartedAt
-		if call.EndedAt != nil {
-			end = *call.EndedAt
-		}
-		attrs := []otlpAttribute{
-			otlpString("rpc.system", "mcp"),
-			otlpString("rpc.method", call.Method),
-			otlpString("mcpsnoop.call.id", call.ID),
-			otlpString("mcpsnoop.call.status", call.Status),
-			otlpString("mcpsnoop.call.state", call.State),
-			otlpBool("mcpsnoop.call.is_tool", call.IsTool),
-			otlpBool("mcpsnoop.call.is_error", call.IsError),
-			otlpBool("mcpsnoop.call.tool_error", call.ToolError),
-		}
-		if call.ToolName != "" {
-			attrs = append(attrs, otlpString("mcpsnoop.call.tool_name", call.ToolName))
-		}
-		if call.DurationMS != nil {
-			attrs = append(attrs, otlpDouble("mcpsnoop.call.duration_ms", *call.DurationMS))
-		}
-		if call.CancelledAt != nil {
-			attrs = append(attrs, otlpString("mcpsnoop.call.cancelled_at", call.CancelledAt.Format(time.RFC3339Nano)))
-		}
-		if call.CancelReason != "" {
-			attrs = append(attrs, otlpString("mcpsnoop.call.cancel_reason", call.CancelReason))
-		}
-		if call.LateResult {
-			attrs = append(attrs, otlpBool("mcpsnoop.call.late_result", true))
-		}
-		status := "STATUS_CODE_OK"
-		if call.State == "pending" || call.State == "superseded" || call.Status == "call_cancelled" || call.Status == "late_result" {
-			status = "STATUS_CODE_UNSET"
-		}
-		if call.IsError {
-			status = "STATUS_CODE_ERROR"
-		}
-		kind := "SPAN_KIND_CLIENT"
-		if call.Direction == proxy.ServerToClient {
-			kind = "SPAN_KIND_SERVER"
-		}
-		spans = append(spans, otlpSpan{
-			TraceID:           traceID,
-			SpanID:            otlpID(8, "span", data.Session.ID, call.ID, string(call.Direction)),
-			ParentSpanID:      parentSpanID,
-			TraceState:        traceState,
-			Name:              call.Method,
-			Kind:              kind,
-			StartTimeUnixNano: fmt.Sprint(call.StartedAt.UnixNano()),
-			EndTimeUnixNano:   fmt.Sprint(end.UnixNano()),
-			Attributes:        attrs,
-			Status:            otlpStatus{Code: status},
-		})
+	for i, call := range data.Calls {
+		spans = append(spans, callSpans(call, byCall[i], data, sessionTraceID)...)
 	}
 	payload := otlpExport{ResourceSpans: []otlpResourceSpans{{
 		Resource: otlpResource{Attributes: []otlpAttribute{
@@ -922,6 +1045,461 @@ func WriteOTLP(w io.Writer, data SessionExport) error {
 	enc := jsonwire.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(payload)
+}
+
+// mcpSemconvAttrs is the OpenTelemetry semantic-convention surface for one MCP
+// call. These names, rather than mcpsnoop's own, are what make a capture land in
+// an off-the-shelf MCP dashboard instead of needing one built for this tool.
+//
+// Verified against the model in open-telemetry/semantic-conventions-genai,
+// model/mcp/{registry,common,spans}.yaml, at Development stability, as released
+// in v0.1.0. mcp.method.name
+// is the only required attribute; the rest are conditional on data the capture
+// may not hold, and each condition below is the one the model states.
+//
+// mcp.session.id is deliberately absent. It identifies a connection-scoped MCP
+// session, and revision 2026-07-28 removed that concept, so a current capture has
+// nothing to put there. A legacy capture had the header but mcpsnoop never
+// recorded it. Writing mcpsnoop's own capture id there would be a different
+// identifier wearing the convention's name.
+//
+// gen_ai.tool.call.arguments, gen_ai.tool.call.result and gen_ai.prompt.variable.*
+// are opt-in in the model and carry payloads the model itself flags as possibly
+// sensitive. They stay out until a flag asks for them, since an export is a file
+// people hand around.
+func mcpSemconvAttrs(call CallExport, data SessionExport) []otlpAttribute {
+	return mcpAttrs(call, data, mcpAttrOptions{requestID: call.ID, operation: true, outcome: true})
+}
+
+// mcpAttrOptions says which request a span covers and what it stands for. A
+// call that took one request is all three at once. A hop of a multi round-trip
+// operation is one request among several and stands for neither the tool
+// execution nor, unless it is the last, the outcome.
+type mcpAttrOptions struct {
+	requestID string
+	operation bool
+	outcome   bool
+}
+
+func mcpAttrs(call CallExport, data SessionExport, o mcpAttrOptions) []otlpAttribute {
+	attrs := []otlpAttribute{otlpString("mcp.method.name", call.Method)}
+	if call.ToolName != "" {
+		attrs = append(attrs, otlpString("gen_ai.tool.name", call.ToolName))
+	}
+	// Set for a tool call and for nothing else, which is what lets a consumer
+	// treat an MCP tool call like any other tool call without the attribute
+	// claiming an operation kind for a handshake or a listing.
+	if call.IsTool && o.operation {
+		attrs = append(attrs, otlpString("gen_ai.operation.name", "execute_tool"))
+	}
+	if name := mcpPromptName(call); name != "" {
+		attrs = append(attrs, otlpString("gen_ai.prompt.name", name))
+	}
+	if uri := mcpResourceURI(call); uri != "" {
+		attrs = append(attrs, otlpString("mcp.resource.uri", uri))
+	}
+	// A string, and left out for a null or absent id, both as the registry says.
+	if o.requestID != "" && o.requestID != "null" {
+		attrs = append(attrs, otlpString("jsonrpc.request.id", o.requestID))
+	}
+	if o.outcome {
+		if call.Error != nil {
+			// rpc.status_code is a string across every RPC system, so the JSON-RPC
+			// code goes in as decimal text. A bare number here is the mistake that
+			// makes a payload look right and get rejected at the collector.
+			attrs = append(attrs, otlpString("rpc.status_code", strconv.Itoa(call.Error.Code)))
+		}
+		if t := mcpErrorType(call); t != "" {
+			attrs = append(attrs, otlpString("error.type", t))
+		}
+	}
+	if data.Capabilities != nil && data.Capabilities.ProtocolVersion != "" {
+		attrs = append(attrs, otlpString("mcp.protocol.version", data.Capabilities.ProtocolVersion))
+	}
+	if t := mcpNetworkTransport(data.Session.Transport); t != "" {
+		attrs = append(attrs, otlpString("network.transport", t))
+	}
+	if host, port := mcpServerAddress(data.Session.Endpoint); host != "" {
+		attrs = append(attrs, otlpString("server.address", host))
+		if port > 0 {
+			attrs = append(attrs, otlpInt("server.port", int64(port)))
+		}
+	}
+	return attrs
+}
+
+// mcpSpanName follows the convention, "{mcp.method.name} {target}", where target
+// is the tool or prompt name when the call names one. The resource URI is left
+// out on purpose: the model says instrumentation SHOULD NOT use it as the target
+// by default, because a URI per span makes span names high cardinality and a
+// tracing backend groups by name.
+func mcpSpanName(call CallExport) string {
+	if call.ToolName != "" {
+		return call.Method + " " + call.ToolName
+	}
+	if name := mcpPromptName(call); name != "" {
+		return call.Method + " " + name
+	}
+	return call.Method
+}
+
+// mcpErrorType is error.type, which the model requires if and only if the
+// operation failed, so this returns empty for everything the span does not mark
+// ERROR. A tool error is a JSON-RPC call that succeeded while the result said it
+// did not, and the model names that exact case "tool_error".
+func mcpErrorType(call CallExport) string {
+	switch {
+	case call.ToolError:
+		return "tool_error"
+	case call.Error != nil:
+		return strconv.Itoa(call.Error.Code)
+	case call.IsError:
+		// The store settled it as failed without a JSON-RPC error object, which a
+		// terminal task failure can do. _OTHER is the registry's fallback for an
+		// error with no lower-cardinality name.
+		return "_OTHER"
+	}
+	return ""
+}
+
+// statusMessage is the span status description, which the model says SHOULD match
+// JSONRPCError.message when the status is ERROR. A tool error carries its text
+// inside the result rather than in an error object, so there is nothing to quote.
+func statusMessage(status string, call CallExport) string {
+	if status != "STATUS_CODE_ERROR" || call.Error == nil {
+		return ""
+	}
+	return call.Error.Message
+}
+
+// mcpNetworkTransport maps the captured transport onto network.transport, which
+// the model pins to "pipe" for stdio and to the HTTP carrier otherwise. Empty for
+// a legacy log whose frames named no transport, since guessing would assert
+// something the capture does not say.
+func mcpNetworkTransport(transport string) string {
+	switch transport {
+	case string(proxy.TransportStdio):
+		return "pipe"
+	case string(proxy.TransportHTTP):
+		return "tcp"
+	}
+	return ""
+}
+
+// mcpResourceURI is the resource URI for the request types the model lists as
+// carrying one. Any other method is left alone, so a tools/call argument named
+// uri never reads as a resource.
+func mcpResourceURI(call CallExport) string {
+	switch call.Method {
+	case "resources/read", "resources/subscribe", "resources/unsubscribe", "notifications/resources/updated":
+		return paramString(call.Params, "uri")
+	}
+	return ""
+}
+
+// mcpPromptName is the prompt a call names, read only for prompts/get. tools/call
+// also puts a name in params, and reading it generically would file a tool under
+// gen_ai.prompt.name.
+func mcpPromptName(call CallExport) string {
+	if call.Method != "prompts/get" {
+		return ""
+	}
+	return paramString(call.Params, "name")
+}
+
+// paramString reads one top-level string parameter, and returns empty for
+// anything that is not a string, since the value goes out as a string attribute.
+func paramString(params json.RawMessage, key string) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(params, &fields) != nil {
+		return ""
+	}
+	var value string
+	if raw, ok := fields[key]; !ok || json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return value
+}
+
+// mcpServerAddress splits the captured endpoint into server.address and
+// server.port. The port is the one the request actually went to, so a URL that
+// left it implicit resolves to its scheme's default rather than reporting none.
+// Empty host for a stdio capture, which has no endpoint.
+func mcpServerAddress(endpoint string) (string, int) {
+	if endpoint == "" {
+		return "", 0
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return "", 0
+	}
+	if p := u.Port(); p != "" {
+		port, err := strconv.Atoi(p)
+		if err != nil {
+			return u.Hostname(), 0
+		}
+		return u.Hostname(), port
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Hostname(), 443
+	case "http":
+		return u.Hostname(), 80
+	}
+	return u.Hostname(), 0
+}
+
+// spanContext is where a span hangs in its trace.
+type spanContext struct {
+	traceID, parent, state string
+}
+
+// callSpans renders one operation. One that took a single request is one
+// mcp.client span, as it always was.
+//
+// One that took several, which multi round-trip requests make ordinary, is a
+// span per request. The convention defines mcp.client as a request and the wait
+// for its answer, and the specification says a retry is an independent request
+// with its own id, so one span stretched over all of them would carry only the
+// first id and fold the time a person spent answering into what reads as the
+// server's latency. A tool call among those also gets the GenAI execute_tool span
+// above its hops, covering the whole operation, so a backend sees the server's
+// time on the hops and the end-to-end time on the parent, and neither pollutes
+// the other.
+func callSpans(call CallExport, in *InteractionExport, data SessionExport, sessionTraceID string) []otlpSpan {
+	ctx := spanContext{traceID: sessionTraceID}
+	if propagated, ok := callTraceContext(call); ok {
+		ctx = spanContext{traceID: propagated.TraceID, parent: propagated.ParentSpanID, state: propagated.TraceState}
+	}
+	if in == nil || in.RoundTrips < 2 || !in.HopsComplete {
+		return []otlpSpan{singleCallSpan(call, in, data, ctx)}
+	}
+	spans := make([]otlpSpan, 0, len(in.Hops)+1)
+	hopCtx := ctx
+	// execute_tool requires the tool's name, so a tools/call that never named one
+	// keeps its hops and goes without a parent rather than inventing one.
+	underTool := call.IsTool && call.ToolName != ""
+	if underTool {
+		parent := executeToolSpan(call, in, data, ctx)
+		spans = append(spans, parent)
+		hopCtx = spanContext{traceID: ctx.traceID, parent: parent.SpanID, state: ctx.state}
+	}
+	for i, h := range in.Hops {
+		spans = append(spans, hopSpan(call, in, h, i, data, hopCtx, underTool))
+	}
+	return spans
+}
+
+func singleCallSpan(call CallExport, in *InteractionExport, data SessionExport, ctx spanContext) otlpSpan {
+	end := callEnd(call)
+	attrs := mcpSemconvAttrs(call, data)
+	attrs = append(attrs, rpcCompatAttrs(call)...)
+	attrs = append(attrs, logicalCallAttrs(call)...)
+	// Several requests whose breakdown the store could no longer give in full,
+	// which a live store that released old frames produces. One span is the honest
+	// shape when the hops are unknown, and the split still comes along because
+	// the store accumulates it as frames arrive, so it is exact either way.
+	if in != nil && in.RoundTrips > 1 {
+		attrs = append(attrs, roundTripAttrs(in)...)
+		attrs = append(attrs, otlpBool("mcpsnoop.call.hops_complete", in.HopsComplete))
+	}
+	status := callStatus(call)
+	// Every span here is the initiator-side one the convention calls mcp.client,
+	// which it fixes at kind client whichever peer initiated, because what is
+	// measured is the wait for the peer's reply. mcpsnoop is on the wire rather
+	// than inside either peer, so it has no receiver-side timing to report and
+	// emits no mcp.server span. Under 2026-07-28 a server cannot initiate a
+	// request at all, so the server-initiated case is legacy captures only.
+	return otlpSpan{
+		TraceID:           ctx.traceID,
+		SpanID:            otlpID(8, "span", data.Session.ID, call.ID, string(call.Direction)),
+		ParentSpanID:      ctx.parent,
+		TraceState:        ctx.state,
+		Name:              mcpSpanName(call),
+		Kind:              "SPAN_KIND_CLIENT",
+		StartTimeUnixNano: fmt.Sprint(call.StartedAt.UnixNano()),
+		EndTimeUnixNano:   fmt.Sprint(end.UnixNano()),
+		Attributes:        attrs,
+		Status:            otlpStatus{Code: status, Message: statusMessage(status, call)},
+	}
+}
+
+// executeToolSpan is the GenAI span for one tool execution, which under multi
+// round-trip requests spans several requests and the time a person spent
+// answering between them. It follows gen_ai.execute_tool.internal in the
+// semantic-conventions-genai model: named execute_tool {gen_ai.tool.name}, kind
+// internal, gen_ai.operation.name required.
+//
+// It carries no mcp.method.name on purpose. Its hops do, and a backend counting
+// tools/call by that attribute would otherwise count every operation once more.
+func executeToolSpan(call CallExport, in *InteractionExport, data SessionExport, ctx spanContext) otlpSpan {
+	end := callEnd(call)
+	attrs := []otlpAttribute{
+		otlpString("gen_ai.operation.name", "execute_tool"),
+		otlpString("gen_ai.tool.name", call.ToolName),
+	}
+	if t := mcpErrorType(call); t != "" {
+		attrs = append(attrs, otlpString("error.type", t))
+	}
+	attrs = append(attrs, logicalCallAttrs(call)...)
+	attrs = append(attrs, roundTripAttrs(in)...)
+	status := callStatus(call)
+	return otlpSpan{
+		TraceID:           ctx.traceID,
+		SpanID:            otlpID(8, "span", data.Session.ID, call.ID, string(call.Direction), "execute_tool"),
+		ParentSpanID:      ctx.parent,
+		TraceState:        ctx.state,
+		Name:              "execute_tool " + call.ToolName,
+		Kind:              "SPAN_KIND_INTERNAL",
+		StartTimeUnixNano: fmt.Sprint(call.StartedAt.UnixNano()),
+		EndTimeUnixNano:   fmt.Sprint(end.UnixNano()),
+		Attributes:        attrs,
+		Status:            otlpStatus{Code: status, Message: statusMessage(status, call)},
+	}
+}
+
+// hopSpan is one request of a multi round-trip operation and its answer, which
+// is exactly what the convention means by an mcp.client span. Each carries its
+// own JSON-RPC id and its own duration, the server's time for that request
+// alone. Only the last carries the operation's outcome, since the earlier ones
+// were answered with input_required, which is a request that succeeded.
+//
+// None carries gen_ai.operation.name. The convention asks for it on a span that
+// describes a tool call, and the MCP span model asks that one tool execution not
+// become two spans. Under an execute_tool parent the parent is that execution,
+// and repeating the name on every hop would count one execution as many.
+func hopSpan(call CallExport, in *InteractionExport, h HopExport, i int, data SessionExport, ctx spanContext, underTool bool) otlpSpan {
+	last := i == len(in.Hops)-1
+	end := h.RequestAt
+	switch {
+	case h.ResponseAt != nil:
+		end = *h.ResponseAt
+	case last && call.CancelledAt != nil:
+		// The client stopped waiting here, which is where this request ended.
+		end = *call.CancelledAt
+	}
+	attrs := mcpAttrs(call, data, mcpAttrOptions{requestID: h.RequestID, outcome: last})
+	attrs = append(attrs, rpcCompatAttrs(call)...)
+	attrs = append(attrs, otlpInt("mcpsnoop.hop.index", int64(i)))
+	if len(h.Asked) > 0 {
+		attrs = append(attrs, otlpStrings("mcpsnoop.hop.asked", h.Asked))
+	}
+	if h.AskedUnknown {
+		attrs = append(attrs, otlpBool("mcpsnoop.hop.asked_unknown", true))
+	}
+	// The wait before this request, which is mostly a person deciding, and the
+	// gap a trace view draws between two hops without saying what it was.
+	if h.ClientTurnaroundMS > 0 {
+		attrs = append(attrs, otlpDouble("mcpsnoop.hop.client_turnaround_ms", h.ClientTurnaroundMS))
+	}
+	// With no execute_tool span above them, the last hop is the one place the
+	// operation as a whole can be described, and that description already names
+	// the call. Every other hop names it alone, which is what groups them, and an
+	// attribute key may appear once on a span.
+	if last && !underTool {
+		attrs = append(attrs, logicalCallAttrs(call)...)
+		attrs = append(attrs, roundTripAttrs(in)...)
+	} else {
+		attrs = append(attrs, otlpString("mcpsnoop.call.id", call.ID))
+	}
+	status, message := "STATUS_CODE_OK", ""
+	switch {
+	case h.Pending:
+		status = "STATUS_CODE_UNSET"
+	case last:
+		status = callStatus(call)
+		message = statusMessage(status, call)
+	}
+	return otlpSpan{
+		TraceID:           ctx.traceID,
+		SpanID:            otlpID(8, "span", data.Session.ID, call.ID, string(call.Direction), "hop", strconv.Itoa(i), h.RequestID),
+		ParentSpanID:      ctx.parent,
+		TraceState:        ctx.state,
+		Name:              mcpSpanName(call),
+		Kind:              "SPAN_KIND_CLIENT",
+		StartTimeUnixNano: fmt.Sprint(h.RequestAt.UnixNano()),
+		EndTimeUnixNano:   fmt.Sprint(end.UnixNano()),
+		Attributes:        attrs,
+		Status:            otlpStatus{Code: status, Message: message},
+	}
+}
+
+// rpcCompatAttrs are the generic RPC conventions, kept beside the MCP ones. They
+// are not part of the MCP span definition and rpc.method restates
+// mcp.method.name, but an existing dashboard may be keyed on them, so they go
+// when a release can say they went.
+func rpcCompatAttrs(call CallExport) []otlpAttribute {
+	return []otlpAttribute{
+		otlpString("rpc.system", "mcp"),
+		otlpString("rpc.method", call.Method),
+	}
+}
+
+// logicalCallAttrs describe the operation rather than any one request in it.
+func logicalCallAttrs(call CallExport) []otlpAttribute {
+	attrs := []otlpAttribute{
+		otlpString("mcpsnoop.call.id", call.ID),
+		otlpString("mcpsnoop.call.status", call.Status),
+		otlpString("mcpsnoop.call.state", call.State),
+		otlpBool("mcpsnoop.call.is_tool", call.IsTool),
+		otlpBool("mcpsnoop.call.is_error", call.IsError),
+		otlpBool("mcpsnoop.call.tool_error", call.ToolError),
+		// Which peer opened the exchange. The span kind does not carry it, because
+		// the convention ties kind to the span type rather than to the direction of
+		// travel, and mcpsnoop always reports the initiator side.
+		otlpString("mcpsnoop.call.direction", string(call.Direction)),
+	}
+	if call.ToolName != "" {
+		attrs = append(attrs, otlpString("mcpsnoop.call.tool_name", call.ToolName))
+	}
+	if call.DurationMS != nil {
+		attrs = append(attrs, otlpDouble("mcpsnoop.call.duration_ms", *call.DurationMS))
+	}
+	if call.CancelledAt != nil {
+		attrs = append(attrs, otlpString("mcpsnoop.call.cancelled_at", call.CancelledAt.Format(time.RFC3339Nano)))
+	}
+	if call.CancelReason != "" {
+		attrs = append(attrs, otlpString("mcpsnoop.call.cancel_reason", call.CancelReason))
+	}
+	if call.LateResult {
+		attrs = append(attrs, otlpBool("mcpsnoop.call.late_result", true))
+	}
+	return attrs
+}
+
+// roundTripAttrs split the operation's duration into the server's share and the
+// client's, which sum to the whole by construction in the store.
+func roundTripAttrs(in *InteractionExport) []otlpAttribute {
+	return []otlpAttribute{
+		otlpInt("mcpsnoop.call.round_trips", int64(in.RoundTrips)),
+		otlpDouble("mcpsnoop.call.server_time_ms", in.ServerTimeMS),
+		otlpDouble("mcpsnoop.call.client_turnaround_ms", in.ClientTurnaroundMS),
+	}
+}
+
+// callEnd is when the operation ended for the client. A cancelled call that got
+// no answer ended when the client gave up, and that interval is the hang a
+// cancellation usually reports, so ending its span where it began would show a
+// request that cost nothing.
+func callEnd(call CallExport) time.Time {
+	switch {
+	case call.EndedAt != nil:
+		return *call.EndedAt
+	case call.CancelledAt != nil && call.CancelledAt.After(call.StartedAt):
+		return *call.CancelledAt
+	}
+	return call.StartedAt
+}
+
+func callStatus(call CallExport) string {
+	status := "STATUS_CODE_OK"
+	if call.State == "pending" || call.State == "superseded" || call.Status == "call_cancelled" || call.Status == "late_result" {
+		status = "STATUS_CODE_UNSET"
+	}
+	if call.IsError {
+		status = "STATUS_CODE_ERROR"
+	}
+	return status
 }
 
 // propagatedContext is the W3C trace context a request carried. TraceState is
@@ -966,6 +1544,31 @@ func traceContext(params json.RawMessage) (propagatedContext, bool) {
 		TraceID:      traceID,
 		ParentSpanID: parentSpanID,
 		TraceState:   validTraceState(metaString(meta, "tracestate")),
+	}, true
+}
+
+// callTraceContext is the trace a call joins. params._meta comes first, since
+// that is the carrier the specification names today. The request's HTTP headers
+// come next, because that is where OpenTelemetry's HTTP instrumentation puts a
+// trace, and an MCP SDK writes nothing to _meta on its own, so a call from an
+// instrumented client over HTTP carried its trace only there. A proposal in
+// the Transports Working Group would make the headers the carrier on HTTP, and
+// this order reads either correctly while a client sends only one of them.
+func callTraceContext(call CallExport) (propagatedContext, bool) {
+	if propagated, ok := traceContext(call.Params); ok {
+		return propagated, true
+	}
+	if call.TraceContext == nil {
+		return propagatedContext{}, false
+	}
+	traceID, parentSpanID, ok := parseTraceparent(call.TraceContext.Traceparent)
+	if !ok {
+		return propagatedContext{}, false
+	}
+	return propagatedContext{
+		TraceID:      traceID,
+		ParentSpanID: parentSpanID,
+		TraceState:   validTraceState(call.TraceContext.Tracestate),
 	}, true
 }
 
@@ -1085,6 +1688,14 @@ func otlpDouble(key string, value float64) otlpAttribute {
 	return otlpAttribute{Key: key, Value: otlpAnyValue{DoubleValue: &value}}
 }
 
+func otlpStrings(key string, values []string) otlpAttribute {
+	out := make([]otlpAnyValue, 0, len(values))
+	for _, v := range values {
+		out = append(out, otlpAnyValue{StringValue: &v})
+	}
+	return otlpAttribute{Key: key, Value: otlpAnyValue{ArrayValue: &otlpArrayValue{Values: out}}}
+}
+
 func otlpInt(key string, value int64) otlpAttribute {
 	encoded := strconv.FormatInt(value, 10)
 	return otlpAttribute{Key: key, Value: otlpAnyValue{IntValue: &encoded}}
@@ -1154,6 +1765,8 @@ func exportCall(index int, c store.CallView) CallExport {
 		Result:       c.Result,
 		Error:        c.Err,
 		ErrorName:    errorName(c.Err),
+		HTTPStatus:   c.HTTPStatus,
+		TraceContext: c.TraceContext,
 	}
 	if !c.CancelledAt.IsZero() {
 		cancelledAt := c.CancelledAt
@@ -1179,9 +1792,11 @@ func exportEvent(ev store.EventView, callIndex map[string]int) EventExport {
 		Warning:           ev.Warning,
 		Observation:       ev.Observation,
 		Mismatch:          ev.RoutingMismatch,
+		OutputMismatch:    ev.OutputMismatch,
 		Status:            ev.HTTPStatus,
 		AuthChallenge:     ev.AuthChallenge,
 		Truncated:         ev.Truncated,
+		Abandoned:         ev.Abandoned,
 		Deprecated:        ev.Deprecated,
 		CacheTTLMs:        cacheTTLExport(ev.CacheHint),
 		CacheScope:        ev.CacheHint.Scope,
@@ -1197,8 +1812,12 @@ func exportEvent(ev store.EventView, callIndex map[string]int) EventExport {
 	return out
 }
 
+// writeText renders the session for a person. Every value a peer chose, a
+// method, a tool name, a line of stderr, goes through wiretext.OneLine, since
+// the usual destination is a terminal and the README promises that no escape a
+// capture carries reaches one. A printable value is written as it is.
 func writeText(w io.Writer, data SessionExport) error {
-	_, err := fmt.Fprintf(w, "mcpsnoop session %s (%s)\n", data.Session.ID, data.Session.Label)
+	_, err := fmt.Fprintf(w, "mcpsnoop session %s (%s)\n", wiretext.OneLine(data.Session.ID), wiretext.OneLine(data.Session.Label))
 	if err != nil {
 		return err
 	}
@@ -1227,20 +1846,20 @@ func writeText(w io.Writer, data SessionExport) error {
 					who = in.Method + " " + in.ToolName
 				}
 				if _, err := fmt.Fprintf(w, "  %s: %d round trips, %s total, %s server, %s client\n",
-					oneLine(who), in.RoundTrips,
+					wiretext.OneLine(who), in.RoundTrips,
 					msDuration(in.DurationMS), msDuration(in.ServerTimeMS), msDuration(in.ClientTurnaroundMS)); err != nil {
 					return err
 				}
 				for i, hop := range in.Hops {
 					asked := ""
 					if len(hop.Asked) > 0 {
-						asked = "  asked " + oneLine(strings.Join(hop.Asked, ", "))
+						asked = "  asked " + wiretext.OneLine(strings.Join(hop.Asked, ", "))
 					}
 					state := ""
 					if hop.Pending {
 						state = "  (no answer)"
 					}
-					if _, err := fmt.Fprintf(w, "    hop %d id=%s  %s server", i+1, oneLine(hop.RequestID), msDuration(hop.ServerTimeMS)); err != nil {
+					if _, err := fmt.Fprintf(w, "    hop %d id=%s  %s server", i+1, wiretext.OneLine(hop.RequestID), msDuration(hop.ServerTimeMS)); err != nil {
 						return err
 					}
 					if hop.ClientTurnaroundMS > 0 {
@@ -1275,7 +1894,7 @@ func writeText(w io.Writer, data SessionExport) error {
 			// The message is what the server wrote for a human to read, so it is on
 			// every row rather than standing in for the fields when there are none.
 			if e.Message != "" {
-				if _, err := fmt.Fprintf(w, "    %s\n", oneLine(e.Message)); err != nil {
+				if _, err := fmt.Fprintf(w, "    %s\n", wiretext.OneLine(e.Message)); err != nil {
 					return err
 				}
 			}
@@ -1289,47 +1908,51 @@ func writeText(w io.Writer, data SessionExport) error {
 			return err
 		}
 	}
-	if data.Summary.Definitions != nil && len(data.Summary.Definitions.PerTool) > 0 {
-		hasFindings := false
-		for _, tool := range data.Summary.Definitions.PerTool {
-			if len(tool.Findings) > 0 {
-				hasFindings = true
-				break
+	if data.Summary.Definitions != nil {
+		for _, section := range []struct {
+			title string
+			kinds func(ToolCostExport) []string
+		}{
+			{"schema findings:", func(tool ToolCostExport) []string { return tool.Findings }},
+			{"annotation findings:", func(tool ToolCostExport) []string { return tool.AnnotationFindings }},
+		} {
+			if err := writeToolFindings(w, data.Summary.Definitions.PerTool, section.title, section.kinds); err != nil {
+				return err
 			}
 		}
-		if hasFindings {
-			if _, err := fmt.Fprintln(w, "schema findings:"); err != nil {
+	}
+	if len(data.Summary.Duplicates) > 0 {
+		if _, err := fmt.Fprintln(w, "duplicate calls:"); err != nil {
+			return err
+		}
+		for _, d := range data.Summary.Duplicates {
+			if _, err := fmt.Fprintf(w, "  frame %d, %s %s\n", d.Seq, wiretext.OneLine(d.Tool), d.call().Phrase()); err != nil {
 				return err
 			}
-			for _, tool := range data.Summary.Definitions.PerTool {
-				if len(tool.Findings) == 0 {
-					continue
-				}
-				if _, err := fmt.Fprintf(w, "  %s: %s\n", tool.Name, strings.Join(tool.Findings, ", ")); err != nil {
-					return err
-				}
-			}
-			if _, err := fmt.Fprintln(w); err != nil {
-				return err
-			}
+		}
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
 		}
 	}
 	for _, ev := range data.Events {
 		title := fmt.Sprintf("#%d %s %s %s", ev.Seq, ev.Timestamp.Format(time.RFC3339Nano), ev.Direction, ev.Kind)
 		if ev.Method != "" {
-			title += " " + ev.Method
+			title += " " + wiretext.OneLine(ev.Method)
 		}
 		if ev.ID != "" {
 			title += " id=" + ev.ID
 		}
 		if ev.Warning != "" {
-			title += " warning=" + ev.Warning
+			title += " warning=" + wiretext.OneLine(ev.Warning)
 		}
 		if ev.Observation != "" {
-			title += " observation=" + ev.Observation
+			title += " observation=" + wiretext.OneLine(ev.Observation)
 		}
 		if ev.Truncated {
 			title += " truncated"
+		}
+		if ev.Abandoned {
+			title += " abandoned"
 		}
 		if ev.Deprecated != "" {
 			title += " deprecated"
@@ -1344,14 +1967,14 @@ func writeText(w io.Writer, data SessionExport) error {
 			c := data.Calls[*ev.CallIndex]
 			title += fmt.Sprintf(" status=%s duration_ms=%s", c.Status, formatDuration(c.DurationMS))
 			if c.ToolName != "" {
-				title += " tool=" + c.ToolName
+				title += " tool=" + wiretext.OneLine(c.ToolName)
 			}
 		}
 		if _, err := fmt.Fprintln(w, title); err != nil {
 			return err
 		}
 		if ev.Text != "" {
-			if _, err := fmt.Fprintln(w, ev.Text); err != nil {
+			if _, err := fmt.Fprintln(w, wiretext.OneLine(ev.Text)); err != nil {
 				return err
 			}
 		} else if len(ev.Raw) > 0 {
@@ -1468,7 +2091,7 @@ func elicitationLine(e ElicitationExport) string {
 			answer += fmt.Sprintf(" after %s", time.Duration(*e.ElapsedMS*float64(time.Millisecond)).Round(time.Millisecond))
 		}
 	}
-	return fmt.Sprintf("%s [%s] %s: %s", oneLine(who), oneLine(e.Mode), oneLine(e.Key), answer)
+	return fmt.Sprintf("%s [%s] %s: %s", wiretext.OneLine(who), wiretext.OneLine(e.Mode), wiretext.OneLine(e.Key), answer)
 }
 
 // elicitationDetail is what was asked for. A form names its fields and their
@@ -1477,9 +2100,9 @@ func elicitationLine(e ElicitationExport) string {
 func elicitationDetail(e ElicitationExport) string {
 	switch {
 	case e.URL != "":
-		out := oneLine(e.URL)
+		out := wiretext.OneLine(e.URL)
 		if e.Host != "" {
-			out += " (host " + oneLine(e.Host) + ")"
+			out += " (host " + wiretext.OneLine(e.Host) + ")"
 		}
 		return out
 	case len(e.Fields) > 0:
@@ -1489,7 +2112,7 @@ func elicitationDetail(e ElicitationExport) string {
 			if typ == "" {
 				typ = "unknown"
 			}
-			parts = append(parts, oneLine(f.Name)+" "+oneLine(typ))
+			parts = append(parts, wiretext.OneLine(f.Name)+" "+wiretext.OneLine(typ))
 		}
 		return strings.Join(parts, ", ")
 	default:
@@ -1497,18 +2120,25 @@ func elicitationDetail(e ElicitationExport) string {
 	}
 }
 
-// oneLine keeps a value the wire supplied from ending the line it is printed on.
-//
-// A key, a message, a field name and a url are all written by the server, and a
-// newline in one of them closes the line it lands in, so the lines after it read
-// as more ledger rows in a document somebody diffs. Quoting rather than dropping
-// keeps the value recoverable, and matches what inventory and stats already do
-// with the values they print.
-func oneLine(s string) string {
-	if strings.ContainsFunc(s, unicode.IsControl) {
-		return strconv.Quote(s)
+// writeToolFindings writes one per-tool findings section of the text export, or
+// nothing when no tool has any. A tool name came from the server, so it goes
+// through wiretext.OneLine like every other wire value printed here.
+func writeToolFindings(w io.Writer, tools []ToolCostExport, title string, kinds func(ToolCostExport) []string) error {
+	if !slices.ContainsFunc(tools, func(tool ToolCostExport) bool { return len(kinds(tool)) > 0 }) {
+		return nil
 	}
-	return s
+	if _, err := fmt.Fprintln(w, title); err != nil {
+		return err
+	}
+	for _, tool := range tools {
+		if found := kinds(tool); len(found) > 0 {
+			if _, err := fmt.Fprintf(w, "  %s: %s\n", wiretext.OneLine(tool.Name), strings.Join(found, ", ")); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := fmt.Fprintln(w)
+	return err
 }
 
 // msDuration renders a millisecond figure the way the rest of the text export

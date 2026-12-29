@@ -14,6 +14,7 @@ import (
 
 	"github.com/kerlenton/mcpsnoop/internal/exporter"
 	"github.com/kerlenton/mcpsnoop/internal/store"
+	"github.com/kerlenton/mcpsnoop/internal/wiretext"
 )
 
 const (
@@ -144,7 +145,7 @@ func buildCheckSARIF(log checkLog, summaries []checkSummary, selected map[checkS
 		ruleIndex[rule.ID] = i
 	}
 	b := &sarifBuilder{
-		uri:       sarifArtifactURI(log.path),
+		uriOf:     func(sessionID string) string { return sarifArtifactURI(log.fileOf(sessionID)) },
 		lines:     log.lines,
 		selected:  selected,
 		ruleIndex: ruleIndex,
@@ -194,7 +195,7 @@ func buildCheckSARIF(log checkLog, summaries []checkSummary, selected map[checkS
 
 // sarifBuilder accumulates the results of one run.
 type sarifBuilder struct {
-	uri       string
+	uriOf     func(sessionID string) string
 	lines     exporter.FrameLines
 	selected  map[checkSignal]bool
 	ruleIndex map[string]int
@@ -205,7 +206,7 @@ type sarifBuilder struct {
 // over the same log produce byte-identical output.
 func (b *sarifBuilder) session(st *store.Store, summary checkSummary) {
 	sessionID := summary.sessionID
-	if why := summary.driftUnverified(); why != "" && b.selected[checkDrift] {
+	if why := summary.driftUnverified(); why != "" && summary.drift.BaselineError == "" && b.selected[checkDrift] {
 		// Only when the run asked to be gated on drift. A code-scanning alert is a
 		// thing somebody has to dismiss by hand, and it outlives the run that filed
 		// it; a first-seen baseline is the ordinary state of an ephemeral CI, so
@@ -213,61 +214,37 @@ func (b *sarifBuilder) session(st *store.Store, summary checkSummary) {
 		// It is also a fact about the run rather than about the traffic, which is
 		// what a text summary is for. Where the gate does care, the level follows
 		// the gate, the way every other result here does.
+		//
+		// A baseline error is filed below instead, at the line of the tool list.
 		b.add(sessionID, sarifRuleID(checkDrift), b.level(checkDrift),
+			fmt.Sprintf("session %s: %s", sessionID, why),
+			"baseline-unverified", 0)
+	}
+	if why := summary.loosenedUnverified(); why != "" && b.selected[checkLoosened] {
+		// The same reasoning as drift. The gate counts an unverified baseline for a
+		// run that asked about loosening, so the report has to carry a result for it.
+		b.add(sessionID, sarifRuleID(checkLoosened), b.level(checkLoosened),
 			fmt.Sprintf("session %s: %s", sessionID, why),
 			"baseline-unverified", 0)
 	}
 
 	var toolListSeq uint64
-	pending := make(map[string]bool)
 	for _, event := range st.Timeline(sessionID) {
 		if event.Kind == store.EventResponse && event.Call != nil && event.Call.Method == "tools/list" {
 			// The last page, not the first: a paginated listing is only complete after
 			// it, and drift compares the complete list.
 			toolListSeq = event.Seq
 		}
-		if event.Errored {
-			// Keyed off the frames the store counted the errors on, so the report
-			// names them rather than re-deriving the conditions and drifting from the
-			// gate. Deriving them from Call.Errored instead reported neither a
-			// transport failure nor an unmatched error response, both of which carry
-			// no call, and anchored an async task failure at the call's first response
-			// rather than at the frame that failed it.
-			b.frame(sessionID, checkError, sarifErrorMessage(sessionID, event), event.Seq)
-		}
-		if event.Kind == store.EventInvalid {
-			b.frame(sessionID, checkInvalid,
-				fmt.Sprintf("session %s frame %d: frame on the protocol channel is not valid JSON-RPC", sessionID, event.Seq), event.Seq)
-		}
-		if event.Warning != "" {
-			b.frame(sessionID, checkWarn,
-				fmt.Sprintf("session %s frame %d: %s", sessionID, event.Seq, event.Warning), event.Seq)
-		}
-		if event.RoutingMismatch {
-			// A mismatched frame usually carries the warning naming it, and then it is
-			// two findings under two rules, exactly as the gate counts it under two
-			// signals. Reporting fewer results than the gate counts would leave a
-			// failing run with nothing to open.
-			b.frame(sessionID, checkMismatch, sarifMismatchMessage(sessionID, event.Seq, event.Warning), event.Seq)
-		}
-		if event.Deprecated != "" {
-			b.frame(sessionID, checkDeprecated,
-				fmt.Sprintf("session %s frame %d: %s", sessionID, event.Seq, event.Deprecated), event.Seq)
-		}
-		if event.LateResult {
-			// Keyed off the frame the store counted it on, like the error axis above.
-			// Call.LateResult is true from the request frame onwards once the answer
-			// lands, so reading it here would report the same finding twice.
-			b.frame(sessionID, checkLateResult, sarifLateResultMessage(sessionID, event), event.Seq)
-		}
-		if event.Kind == store.EventRequest && event.Call != nil && event.Call.State == store.Pending {
-			// A multi round-trip retry continues the same call, so keying on the call
-			// reports one hung operation rather than one per round trip.
-			if key := sarifCallKey(*event.Call); !pending[key] {
-				pending[key] = true
-				b.frame(sessionID, checkPending, sarifPendingMessage(sessionID, event.Seq, *event.Call), event.Seq)
-			}
-		}
+	}
+	for _, f := range frameFindings(st, sessionID) {
+		b.frame(sessionID, f.signal, fmt.Sprintf("session %s frame %d: %s", sessionID, f.seq, f.text), f.seq)
+	}
+
+	// One result per repeated call, the unit the gate counts, anchored at the
+	// request that repeated it.
+	for _, d := range summary.duplicates {
+		b.frame(sessionID, checkDuplicate,
+			fmt.Sprintf("session %s frame %d: %s", sessionID, d.Seq, duplicateFindingText(d)), d.Seq)
 	}
 
 	// Drift and a baseline error both concern the advertised tool list, so both
@@ -286,9 +263,18 @@ func (b *sarifBuilder) session(st *store.Store, summary checkSummary) {
 	for _, kind := range store.ToolDriftKinds {
 		for _, name := range summary.drift.Names(kind) {
 			b.add(sessionID, sarifRuleID(checkDrift), driftLevel,
-				fmt.Sprintf("session %s: tool %q %s", sessionID, name, driftLabel(kind)),
+				fmt.Sprintf("session %s: %s", sessionID, driftFindingText(name, kind)),
 				string(kind)+"/"+name, toolListSeq)
 		}
+	}
+
+	// One result per loosened tool, the unit the gate counts, with every hint that
+	// moved spelled out, so the alert says what changed rather than that something did.
+	loosenedLevel := b.level(checkLoosened)
+	for _, name := range summary.drift.LoosenedNames() {
+		b.add(sessionID, sarifRuleID(checkLoosened), loosenedLevel,
+			fmt.Sprintf("session %s: %s", sessionID, loosenedFindingText(name, summary.drift.Shifts[name])),
+			"loosened/"+name, toolListSeq)
 	}
 
 	// Looped over store.ObservationalSchemaKinds for the reason the drift loop
@@ -299,9 +285,30 @@ func (b *sarifBuilder) session(st *store.Store, summary checkSummary) {
 	for _, kind := range store.ObservationalSchemaKinds {
 		for _, name := range summary.schema.Names(kind) {
 			b.add(sessionID, sarifRuleID(checkSchema), schemaLevel,
-				fmt.Sprintf("session %s: tool %q schema uses %s", sessionID, name, kind),
+				fmt.Sprintf("session %s: %s", sessionID, schemaFindingText(name, kind)),
 				string(kind)+"/"+name, toolListSeq)
 		}
+	}
+
+	// Looped over store.ObservationalAnnotationKinds for the same reason, and
+	// anchored at the tools/list response that advertised the annotations. The
+	// violation is not among them, since it is already a warning on that frame.
+	annotationsLevel := b.level(checkAnnotations)
+	for _, kind := range store.ObservationalAnnotationKinds {
+		for _, name := range summary.annotations.Names(kind) {
+			b.add(sessionID, sarifRuleID(checkAnnotations), annotationsLevel,
+				fmt.Sprintf("session %s: %s", sessionID, annotationFindingText(name, kind)),
+				string(kind)+"/"+name, toolListSeq)
+		}
+	}
+
+	// One result per description that instructs the model, anchored at the
+	// tools/list response that advertised it.
+	instructionLevel := b.level(checkInstruction)
+	for _, f := range summary.instruction {
+		b.add(sessionID, sarifRuleID(checkInstruction), instructionLevel,
+			fmt.Sprintf("session %s: %s", sessionID, contentFindingText(f)),
+			"instruction/"+f.Tool, toolListSeq)
 	}
 
 	if summary.missingFrames > 0 {
@@ -332,8 +339,8 @@ func (b *sarifBuilder) add(sessionID, ruleID, level, message, anchor string, seq
 			sarifFingerprintKey: sarifFingerprint(sessionID, ruleID, anchor),
 		},
 	}
-	if b.uri != "" {
-		physical := sarifPhysicalLocation{ArtifactLocation: sarifArtifactLocation{URI: b.uri}}
+	if uri := b.uriOf(sessionID); uri != "" {
+		physical := sarifPhysicalLocation{ArtifactLocation: sarifArtifactLocation{URI: uri}}
 		if seq != 0 {
 			if line, ok := b.lines.Line(sessionID, seq); ok {
 				physical.Region = &sarifRegion{StartLine: line}
@@ -401,7 +408,7 @@ func checkSARIFRules() []sarifRule {
 		ID:               sarifAssertionRuleID,
 		Name:             "AssertionFailure",
 		ShortDescription: sarifMessage{Text: "The session violates an asserted contract"},
-		FullDescription:  sarifMessage{Text: "A --max-duration, --expect-tool or --forbid-tool assertion failed: a completed tool call exceeded the latency budget, a tool that had to be called never was, or a forbidden tool was."},
+		FullDescription:  sarifMessage{Text: "A check assertion failed: a completed tool call exceeded a latency or round-trip budget, the advertised tool list exceeded a context budget, a tool that had to be called never was, or a forbidden tool was."},
 		Help:             sarifMessage{Text: "The result names which assertion failed and what the run actually did. Either the run stopped meeting the contract, or the contract has moved on and the flag on the check step needs updating."},
 	}, sarifRule{
 		ID:               sarifTruncationRuleID,
@@ -420,8 +427,8 @@ func checkSARIFSignalRule(signal checkSignal) (name, short, full, help string) {
 			"Open the frame the result points at and read what the server actually said, which the message carries verbatim. A run that exercises failure paths on purpose can drop error from --fail-on, or capture only the traffic under test."
 	case checkInvalid:
 		return "InvalidFrame", "A frame is not valid JSON-RPC",
-			"A frame on the protocol channel could not be parsed as JSON-RPC, which usually means something wrote to the transport that is not part of the protocol, or the stream is corrupted.",
-			"On stdio this is almost always a server logging to stdout, which the transport reserves for the protocol. Send that output to stderr instead. If the frame is JSON-RPC that mcpsnoop could not parse, the line the result points at is the whole evidence."
+			"A frame on the protocol channel could not be parsed as JSON-RPC, which usually means something wrote to the transport that is not part of the protocol, or the stream is corrupted. A client switching a stdio connection to HTTP/2 counts here as well, since the capture ends at that frame.",
+			"On stdio this is almost always a server logging to stdout, which the transport reserves for the protocol. Send that output to stderr instead. If the frame is JSON-RPC that mcpsnoop could not parse, the line the result points at is the whole evidence. Where the message says the client switched the connection to HTTP/2, the session itself is fine and the capture is what stopped."
 	case checkWarn:
 		return "ProtocolWarning", "A frame violates a protocol expectation",
 			"A frame breaks an expectation the MCP or JSON-RPC specification sets, such as reusing an id already in flight, answering one id twice, or replying with neither result nor error.",
@@ -438,6 +445,10 @@ func checkSARIFSignalRule(signal checkSignal) (name, short, full, help string) {
 		return "LateResult", "A response arrived after its request was cancelled",
 			"The client cancelled a request and the server answered it anyway. The spec says a server receiving a cancellation SHOULD not send a response for it and that a client SHOULD ignore one that arrives, so this is wasted work on both sides rather than a protocol violation, which is why it is not in the default gate.",
 			"The message carries how long after the cancellation the answer arrived. A short delay is the race the specification allows for, since a cancellation can reach a server that has already replied. A long one means the server carried on working after being told to stop."
+	case checkDuplicate:
+		return "DuplicateCall", "A tool call was repeated before the first attempt's outcome was known",
+			"The client sent a tool call again, with the same arguments, after cancelling an identical call or while one was still unanswered. A server may finish work it was asked to cancel, and an answer can be lost on the way back, so a tool that does not declare idempotentHint may have done its work twice. MCP says nothing about retrying a tool call. Tools declared read-only or idempotent are not reported, and neither is a retry the wire shows did no extra work.",
+			"The result names the tool, the frame that repeated the call and the attempt it repeated, and says it ran twice when the server answered both. Make the tool safe to repeat and declare idempotentHint, have the server recognise a repeat by a key carried in the arguments, or have the client learn the first attempt's outcome before sending it again."
 	case checkDrift:
 		return "ToolDefinitionDrift", "An advertised tool definition changed after approval",
 			"An advertised tool differs from the trusted first-seen baseline for its server label in its description, title, input or output schema, annotations or icons, or a tool was added or removed. A baseline that could not be read is reported here too, since drift could not be verified.",
@@ -450,44 +461,39 @@ func checkSARIFSignalRule(signal checkSignal) (name, short, full, help string) {
 		return "SchemaFinding", "An advertised tool schema uses something that travels badly",
 			"A tool's inputSchema or outputSchema declares a dialect other than the 2020-12 the revision defaults to, or uses a composition keyword, a reference, or a property with no way of saying what it accepts. None of it is a violation, which is why it is not in the default gate; each one is a place two clients can read the same schema differently.",
 			"The result names the tool and what it uses. Nothing here is wrong on the wire, so treat it as portability rather than a bug: a schema that only your own client has to read can keep all of it. An inputSchema with no object root is the one real violation and is reported as a warning on the tools/list frame instead."
+	case checkLoosened:
+		return "AnnotationsLoosened", "A tool's annotations now claim less risk than the baseline trusted",
+			"Since the baseline was approved, a tool turned read-only, stopped calling itself destructive, became safe to retry, narrowed itself to a closed world, or sent a hint that is no longer a boolean. Clients act on these hints. VS Code skips its confirmation for a read-only tool, Codex in its default approval mode runs one without asking, and Claude Code runs it beside other calls, so a loosened hint can switch off a check nobody agreed to switch off.",
+			"The result names the tool and each hint with its old and new value. If the server really changed what the tool does, review it and run mcpsnoop baseline --accept. If the tool still does what it did, the server is now understating it, and the hint is what to fix. A change that only adds risk is reported by drift and never here."
+	case checkAnnotations:
+		return "AnnotationFinding", "A tool declares its behaviour badly or not at all",
+			"A tool carries no behaviour hint, leaves out one of readOnlyHint, destructiveHint and openWorldHint, or claims to be read-only and destructive at once. None of it is a protocol violation, which is why it is not in the default gate. Each one changes what clients do, since a tool without hints is taken to write, to destroy and to reach the open world. A hint of the wrong type is a violation, and is reported as a warning instead.",
+			"The result names the tool and what it is missing or gets wrong. Declaring every hint as a boolean, true or false, is what lets clients skip confirmations for tools that only read and run them side by side, and ChatGPT's app review requires readOnlyHint, destructiveHint and openWorldHint explicitly."
 	case checkIncomplete:
 		return "IncompleteCapture", "Frames were dropped, so the capture understates the session",
 			"Envelopes were dropped upstream, inferred from gaps in the per-session sequence numbers. Every other signal is then a floor rather than a total, because the dropped frames were never judged.",
 			"Every other count in this report is a floor, not a total, so a green run over an incomplete capture proves less than it looks. Frames are dropped when a sink cannot keep up, so a slow or blocked sink is the first place to look."
+	case checkInstruction:
+		return "DescriptionInstructs", "A tool description tells the model how to behave",
+			"An advertised tool's description says what the model should do rather than what the tool does, such as always calling the tool, never refusing, or disregarding its own guidelines. Guidance about calling a tool is legitimate and only a narrow set of phrases is recognised, which is why it is not in the default gate.",
+			"The result names the tool and the phrase. A description is a prompt the agent obeys, so one that steers the model changes how every tool on that server gets used. If the wording is guidance about calling the tool, describe what the tool does instead. If it is not, the server is steering the model and the description is what to change."
+	case checkRevision:
+		return "NoCurrentRevision", "The server did not list the current protocol revision",
+			"The client asked the server to discover itself, which the 2026-07-28 revision makes mandatory, and the answer did not list that revision: the method was not found, the request was refused, or the server named only older ones. The server still works with clients that keep the older handshake, and a capture that never asked gets no verdict.",
+			"The result says which of the three happened, and the frame that says it. A server on an SDK release older than 2026-07-28 needs the SDK update, and one that answers Method not found on purpose serves only the older revisions. Either way a client that probes first falls back on every session."
+	case checkDeadline:
+		return "CallPastClientLimit", "A call ran past a wait its client applies",
+			"An answered call took longer than its client waits by default: a server that took more than 30 seconds to start for Claude Code, or any request to an HTTP server that took more than 60 seconds. Every wait is a default the user can change, and only a client whose documented limits are known gets a verdict.",
+			"The result names the call, how long it took and how long the client gives it. Start a stdio server from the installed program rather than a package runner, or make the server answer sooner. A user can raise the wait, but one who has to is a user the server lost first."
+	case checkInjection:
+		return "ContentAddressesModel", "A tool result or a server log carries text addressed to the model",
+			"A tool result, a log notification or a line of stderr opens a system or instruction block, holds two or more phrases addressed to the model, or holds invisible characters such as bidi controls or tag characters. A server may return whatever a document holds, so the finding says the text is there and not that the server wrote it, which is why it is not in the default gate.",
+			"Open the frame the result points at. Text that reaches the model from a tool result is as readable by the model as its own instructions, and a read-only tool is no protection against it. If the server wrote it, that is a tool to stop using. If a document did, the tool's output is input the model should not trust blindly."
 	}
 	// Deliberately generic, and deliberately covered by a test that walks
 	// checkSignalOrder, because a signal reaching a code-scanning alert under a
 	// placeholder description is worse than one that never reaches it at all.
 	return string(signal), "An mcpsnoop check signal", "A signal reported by mcpsnoop check.", "See the mcpsnoop documentation."
-}
-
-// sarifErrorMessage names what went wrong on the frame the error was counted on,
-// rather than leaving a reader with a count and a frame number. The store counts
-// an error on four kinds of frame, and each one reads differently: a settled
-// call, a task that ended in a failed state, an HTTP failure carrying no
-// JSON-RPC body, and an error response matching no request it could name.
-func sarifErrorMessage(sessionID string, event store.EventView) string {
-	switch {
-	// The failed call is read before the task it was polling: a tasks/get that
-	// errored is the poll failing, not the task, and a task lifecycle frame
-	// carries both calls either way.
-	case event.Kind == store.EventResponse && event.Call != nil && event.Call.Errored:
-		return fmt.Sprintf("session %s frame %d: %s ended in an error: %s",
-			sessionID, event.Seq, sarifCallSubject(*event.Call), sarifErrorDetail(*event.Call))
-	case event.TaskCall != nil:
-		return fmt.Sprintf("session %s frame %d: %s failed as task %s: %s",
-			sessionID, event.Seq, sarifCallSubject(*event.TaskCall), event.TaskID, sarifErrorDetail(*event.TaskCall))
-	case event.Kind == store.EventTransport:
-		return fmt.Sprintf("session %s frame %d: the transport failed with HTTP %d",
-			sessionID, event.Seq, event.HTTPStatus)
-	}
-	// An error response whose id matches no request the capture saw. There is no
-	// call to name, so the frame and its own warning are all a reader gets.
-	if event.Warning != "" {
-		return fmt.Sprintf("session %s frame %d: error response could not be matched to a call: %s",
-			sessionID, event.Seq, event.Warning)
-	}
-	return fmt.Sprintf("session %s frame %d: error response could not be matched to a call", sessionID, event.Seq)
 }
 
 // sarifErrorDetail says why a call is counted as failed, preferring the server's
@@ -500,34 +506,6 @@ func sarifErrorDetail(call store.CallView) string {
 		return "the result is marked isError"
 	}
 	return "the call failed"
-}
-
-// sarifLateResultMessage names the call that was answered after its cancellation
-// and how late the answer was, since the delay is what separates the race the
-// spec allows for from a server that kept working after being told to stop. The
-// store writes that sentence as the frame's observation, so the two formats read
-// alike rather than paraphrasing each other.
-func sarifLateResultMessage(sessionID string, event store.EventView) string {
-	subject := "a cancelled call"
-	if event.Call != nil {
-		subject = sarifCallSubject(*event.Call)
-	}
-	if event.Observation == "" {
-		return fmt.Sprintf("session %s frame %d: %s was answered after it was cancelled", sessionID, event.Seq, subject)
-	}
-	return fmt.Sprintf("session %s frame %d: %s was answered after it was cancelled: %s",
-		sessionID, event.Seq, subject, event.Observation)
-}
-
-func sarifPendingMessage(sessionID string, seq uint64, call store.CallView) string {
-	return fmt.Sprintf("session %s frame %d: %s never got a response", sessionID, seq, sarifCallSubject(call))
-}
-
-func sarifMismatchMessage(sessionID string, seq uint64, warning string) string {
-	if warning == "" {
-		return fmt.Sprintf("session %s frame %d: a routing header disagrees with the body", sessionID, seq)
-	}
-	return fmt.Sprintf("session %s frame %d: routing header mismatch: %s", sessionID, seq, warning)
 }
 
 // sarifCallSubject names a call the way the reader saw it on the wire, tool name
@@ -598,4 +576,48 @@ func sarifArtifactURI(path string) string {
 // legitimate "..data" directory.
 func sarifEscapes(rel string) bool {
 	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// duplicateFindingText says what one repeated call amounts to, written so the
+// JSON report and a SARIF result word it the same way.
+func duplicateFindingText(d store.DuplicateCall) string {
+	return fmt.Sprintf("tool %q %s", d.Tool, d.Phrase())
+}
+
+func driftFindingText(tool string, kind store.ToolDriftKind) string {
+	return fmt.Sprintf("tool %q %s", tool, driftLabel(kind))
+}
+
+// loosenedFindingText spells out every hint that moved, so a reader is told what
+// changed rather than that something did.
+func loosenedFindingText(tool string, shift store.AnnotationShift) string {
+	var moved []string
+	for _, c := range shift.Loosened {
+		// A malformed value is quoted from the wire, so it is escaped here the way
+		// every text report escapes it.
+		moved = append(moved, fmt.Sprintf("%s %s → %s", c.Hint, wiretext.OneLine(c.From), wiretext.OneLine(c.To)))
+	}
+	return fmt.Sprintf("tool %q annotations loosened since the baseline, %s", tool, strings.Join(moved, ", "))
+}
+
+func schemaFindingText(tool string, kind store.SchemaFindingKind) string {
+	return fmt.Sprintf("tool %q schema uses %s", tool, kind)
+}
+
+func annotationFindingText(tool string, kind store.AnnotationFindingKind) string {
+	return fmt.Sprintf("tool %q %s", tool, annotationFindingPhrase(kind))
+}
+
+// annotationFindingPhrase is how a result describes one annotation finding,
+// written to follow the tool's name.
+func annotationFindingPhrase(kind store.AnnotationFindingKind) string {
+	switch kind {
+	case store.AnnotationsMissing:
+		return "declares no behaviour hint, so clients take it to write, to destroy and to reach the open world"
+	case store.AnnotationsImplicit:
+		return "leaves one of readOnlyHint, destructiveHint and openWorldHint to its default"
+	case store.AnnotationsContradictory:
+		return "claims readOnlyHint and destructiveHint at once, which clients resolve differently"
+	}
+	return string(kind)
 }

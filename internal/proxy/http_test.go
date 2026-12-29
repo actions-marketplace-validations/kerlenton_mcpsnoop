@@ -1,12 +1,14 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -50,7 +52,7 @@ func (r *slowByteReader) Close() error { return nil }
 func TestBodyTapConcurrentReadAndClose(t *testing.T) {
 	var count atomic.Int32
 	tap := newBodyTap(&slowByteReader{data: bytes.Repeat([]byte("x"), 400), delay: 20 * time.Microsecond}, 10,
-		func([]byte, bool) { count.Add(1) })
+		func([]byte, bool, bool) { count.Add(1) })
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -67,10 +69,85 @@ func TestBodyTapConcurrentReadAndClose(t *testing.T) {
 	}
 }
 
+// parkedReader holds every Read until released and records whether two Reads
+// ever ran at once, which is the state a Close racing the transport's first read
+// of a request body finds.
+type parkedReader struct {
+	release  chan struct{}
+	inFlight atomic.Int32
+	overlap  atomic.Bool
+	mu       sync.Mutex
+	data     []byte
+}
+
+func (r *parkedReader) Read(p []byte) (int, error) {
+	if r.inFlight.Add(1) > 1 {
+		r.overlap.Store(true)
+	}
+	defer r.inFlight.Add(-1)
+	<-r.release
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func (r *parkedReader) Close() error { return nil }
+
+// TestBodyTapNeverReadsBesideAReader. Close reads a body nobody has started on,
+// so a request the proxy never delivered is still recorded, but net/http can
+// Close from one goroutine while another sits in the first Read waiting for the
+// client. Reading then would run two reads of one body at once, which raced in CI
+// and splits the bytes between the two, and waiting for the reader could wait as
+// long as the client takes. Close has to do neither.
+func TestBodyTapNeverReadsBesideAReader(t *testing.T) {
+	r := &parkedReader{release: make(chan struct{}), data: []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)}
+	var fired atomic.Int32
+	tap := newBodyTap(r, 1024, func([]byte, bool, bool) { fired.Add(1) })
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		_, _ = io.Copy(io.Discard, tap)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for r.inFlight.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reader never reached its first Read")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = tap.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		close(r.release)
+		t.Fatal("Close waited for a reader parked in Read")
+	}
+	close(r.release)
+	<-readerDone
+
+	if r.overlap.Load() {
+		t.Fatal("Close read the body beside a reader that was already in Read")
+	}
+	if got := fired.Load(); got != 1 {
+		t.Fatalf("onDone fired %d times, want exactly 1", got)
+	}
+}
+
 // emitterTo adapts a captureSink into the emit func httpProxyHandler expects.
 func emitterTo(sink *captureSink) func(Direction, []byte, route) {
 	return func(d Direction, raw []byte, rt route) {
-		sink.Emit(Envelope{Direction: d, Raw: append([]byte(nil), raw...), MCPMethod: rt.method, MCPName: rt.name, MCPProtocolVersion: rt.protocolVersion, MCPParamHeaders: rt.params, Batch: rt.batch, Truncated: rt.truncated, Status: rt.status, AuthChallenge: rt.challenge})
+		sink.Emit(Envelope{Direction: d, Raw: append([]byte(nil), raw...), MCPMethod: rt.method, MCPName: rt.name, MCPProtocolVersion: rt.protocolVersion, MCPParamHeaders: rt.params, Batch: rt.batch, Truncated: rt.truncated, Status: rt.status, AuthChallenge: rt.challenge, Exchange: rt.exchange, Abandoned: rt.abandoned})
 	}
 }
 
@@ -82,7 +159,7 @@ func TestBodyTapForwardsFullyAndBoundsObservation(t *testing.T) {
 	run := func(t *testing.T, rc io.ReadCloser, input []byte, cap int, wantTrunc bool) {
 		var observed []byte
 		var truncated bool
-		tap := newBodyTap(rc, cap, func(o []byte, tr bool) {
+		tap := newBodyTap(rc, cap, func(o []byte, tr, _ bool) {
 			observed = append([]byte(nil), o...)
 			truncated = tr
 		})
@@ -459,7 +536,7 @@ func TestHTTPProxySSE(t *testing.T) {
 
 func TestSSETapMultiChunk(t *testing.T) {
 	var got []string
-	tap := newSSETap(io.NopCloser(strings.NewReader("")), maxFrameBytes, func(d []byte, _ bool) { got = append(got, string(d)) })
+	tap := newSSETap(io.NopCloser(strings.NewReader("")), maxFrameBytes, func(d []byte, _, _ bool) { got = append(got, string(d)) })
 	// Feed split across arbitrary chunk boundaries.
 	for _, chunk := range []string{"data: {\"a\":", "1}\n", "\nda", "ta: {\"b\":2}\n\n"} {
 		tap.feed([]byte(chunk))
@@ -471,7 +548,7 @@ func TestSSETapMultiChunk(t *testing.T) {
 
 func TestSSETapMultilineData(t *testing.T) {
 	var got []string
-	tap := newSSETap(io.NopCloser(strings.NewReader("")), maxFrameBytes, func(d []byte, _ bool) { got = append(got, string(d)) })
+	tap := newSSETap(io.NopCloser(strings.NewReader("")), maxFrameBytes, func(d []byte, _, _ bool) { got = append(got, string(d)) })
 
 	tap.feed([]byte("data: first line\ndata: second line\n\n"))
 
@@ -492,7 +569,7 @@ func TestSSETapFlagsTruncated(t *testing.T) {
 
 	var observed []byte
 	var truncated bool
-	tap := newSSETap(io.NopCloser(strings.NewReader("")), observeCap, func(d []byte, tr bool) {
+	tap := newSSETap(io.NopCloser(strings.NewReader("")), observeCap, func(d []byte, tr, _ bool) {
 		observed = append([]byte(nil), d...)
 		truncated = tr
 	})
@@ -514,7 +591,7 @@ func TestSSETapKeepsAWholeEventUnflagged(t *testing.T) {
 
 	var observed []byte
 	var truncated bool
-	tap := newSSETap(io.NopCloser(strings.NewReader("")), maxFrameBytes, func(d []byte, tr bool) {
+	tap := newSSETap(io.NopCloser(strings.NewReader("")), maxFrameBytes, func(d []byte, tr, _ bool) {
 		observed = append([]byte(nil), d...)
 		truncated = tr
 	})
@@ -687,6 +764,579 @@ func TestHTTPDoesNotInventAFailureOnClientCancellation(t *testing.T) {
 
 	for _, env := range sink.byDir(ServerToClient) {
 		t.Fatalf("a client hanging up is not a target failure, got status %d", env.Status)
+	}
+}
+
+// TestHTTPKeepsAFastAnswersStream. The transport reads a request body of known
+// length once more after its last byte, to check nothing follows it. A target
+// that answers the moment it has the body can have its answer arriving before
+// that read, and net/http closes the request body under a handler as soon as
+// the handler starts answering, so the read failed. The transport took that
+// for a broken connection and closed it, and an event stream still on it was
+// cut off after its first event. Rare on a quiet machine and seen in CI, so the
+// body here closes on the answer the way net/http's does, and the race always
+// goes the bad way.
+func TestHTTPKeepsAFastAnswersStream(t *testing.T) {
+	const (
+		request = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow"}}`
+		first   = `{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}`
+		last    = `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`
+	)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: %s\n\n", first)
+		w.(http.Flusher).Flush()
+		time.Sleep(100 * time.Millisecond)
+		fmt.Fprintf(w, "data: %s\n\n", last)
+	}))
+	defer backend.Close()
+	target, _ := url.Parse(backend.URL)
+
+	answering := make(chan struct{})
+	rec := &answerSignal{ResponseRecorder: httptest.NewRecorder(), started: answering}
+	req := httptest.NewRequest(http.MethodPost, "http://mcpsnoop/mcp", nil)
+	req.Body = &closesOnAnswer{data: []byte(request), answering: answering}
+	req.ContentLength = int64(len(request))
+	httpProxyHandler(target, emitterTo(&captureSink{})).ServeHTTP(rec, req)
+
+	if got := rec.Body.String(); !strings.Contains(got, last) {
+		t.Fatalf("the answer was cut off after its first event: %q", got)
+	}
+}
+
+// answerSignal is a ResponseRecorder that says when the handler began answering.
+type answerSignal struct {
+	*httptest.ResponseRecorder
+	started chan struct{}
+	once    sync.Once
+}
+
+func (a *answerSignal) WriteHeader(code int) {
+	a.once.Do(func() { close(a.started) })
+	a.ResponseRecorder.WriteHeader(code)
+}
+
+// closesOnAnswer is a request body as net/http serves one. Its last bytes come
+// with EOF, and once the handler begins answering it is closed, so a read after
+// that fails.
+type closesOnAnswer struct {
+	data      []byte
+	answering chan struct{}
+	read      bool
+}
+
+func (b *closesOnAnswer) Read(p []byte) (int, error) {
+	if !b.read {
+		b.read = true
+		return copy(p, b.data), io.EOF
+	}
+	select {
+	case <-b.answering:
+	case <-time.After(2 * time.Second):
+	}
+	return 0, http.ErrBodyReadAfterClose
+}
+
+func (b *closesOnAnswer) Close() error { return nil }
+
+// TestHTTPRecordsAClientThatLeftBeforeItsAnswer. On 2026-07-28 a client over
+// HTTP cancels a request by closing the stream its answer is coming on, and
+// nothing on the wire says so but the closing. So the proxy records it, once,
+// on the request's exchange, whether the client left before the server began
+// answering or in the middle of a stream. A client that got its answer and then
+// left, and one that never sent a request, have nothing to give up on.
+func TestHTTPRecordsAClientThatLeftBeforeItsAnswer(t *testing.T) {
+	const (
+		request      = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"slow"}}`
+		notification = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+		progress     = `{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}`
+		answer       = `{"jsonrpc":"2.0","id":7,"result":{"content":[]}}`
+	)
+	cases := []struct {
+		name string
+		body string
+		// serve answers the request, and is released when the test ends.
+		serve     func(w http.ResponseWriter, release <-chan struct{})
+		readFirst bool // the client reads one event before it leaves
+		abandoned bool
+	}{
+		{
+			name: "before the server began answering",
+			body: request,
+			serve: func(w http.ResponseWriter, release <-chan struct{}) {
+				<-release
+			},
+			abandoned: true,
+		},
+		{
+			name: "in the middle of the stream",
+			body: request,
+			serve: func(w http.ResponseWriter, release <-chan struct{}) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: %s\n\n", progress)
+				w.(http.Flusher).Flush()
+				<-release
+			},
+			readFirst: true,
+			abandoned: true,
+		},
+		{
+			name: "after the answer came on the stream",
+			body: request,
+			serve: func(w http.ResponseWriter, release <-chan struct{}) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: %s\n\n", answer)
+				w.(http.Flusher).Flush()
+				<-release
+			},
+			readFirst: true,
+		},
+		{
+			name: "with no request to give up on",
+			body: notification,
+			serve: func(w http.ResponseWriter, release <-chan struct{}) {
+				<-release
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			arrived := make(chan struct{}, 1)
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
+				tc.serve(w, release)
+			}))
+			defer backend.Close()
+
+			target, _ := url.Parse(backend.URL)
+			sink := &captureSink{}
+			proxied := httpProxyHandler(target, emitterTo(sink))
+			done := make(chan struct{})
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				proxied.ServeHTTP(w, r)
+			}))
+			defer front.Close()
+			// Released before either server closes, since Close waits for every
+			// handler, and on a failure the proxy's can still be waiting on the
+			// target's, which waits on this.
+			defer close(release)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+			if tc.readFirst {
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+				if !strings.HasPrefix(line, "data: ") {
+					t.Fatalf("first line %q", line)
+				}
+				cancel()
+				resp.Body.Close()
+			} else {
+				go func() {
+					<-arrived
+					cancel()
+				}()
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the proxy never noticed the client leave")
+			}
+
+			var left []Envelope
+			for _, env := range sink.byDir(ClientToServer) {
+				if env.Abandoned {
+					left = append(left, env)
+				}
+			}
+			switch {
+			case !tc.abandoned && len(left) != 0:
+				t.Fatalf("recorded a client giving up with nothing to give up on: %+v", left)
+			case tc.abandoned && len(left) != 1:
+				t.Fatalf("recorded %d departures, want one: %+v", len(left), sink.byDir(ClientToServer))
+			case tc.abandoned && (len(left[0].Raw) != 0 || left[0].Exchange == 0 || left[0].MCPProtocolVersion != "2026-07-28"):
+				t.Fatalf("the departure should name the exchange and carry no frame: %+v", left[0])
+			}
+		})
+	}
+}
+
+// freeAddress returns an address that was listening a moment ago, for RunHTTP
+// to take.
+func freeAddress(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+// streamTarget is a server that answers with an event stream it never ends. It
+// is for one request: arrived gets a value once the proxy has reached it, and
+// done closes once the proxy lets go of it, which is what a stop has to bring
+// about.
+func streamTarget(t *testing.T) (server *httptest.Server, arrived <-chan struct{}, done <-chan struct{}) {
+	t.Helper()
+	hits := make(chan struct{}, 1)
+	finished := make(chan struct{})
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(finished)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1}}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case hits <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+			// A stop that never comes fails the test, by the waits it does
+			// on done, rather than hanging the cleanup below.
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, hits, finished
+}
+
+// runProxy serves RunHTTP on addr in a goroutine. It returns what stops it and
+// the channel that gets the moment it returned.
+func runProxy(t *testing.T, addr, target string, sink Sink, grace time.Duration) (stop context.CancelFunc, returned <-chan time.Time) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	back := make(chan time.Time, 1)
+	go func() {
+		_ = RunHTTP(ctx, HTTPConfig{Listen: addr, Target: target, SessionID: "s", Sink: sink, stopGrace: grace})
+		back <- time.Now()
+	}()
+	return cancel, back
+}
+
+// requestWhenUp sends a request to the proxy at addr and reads the body it
+// gets in the background. RunHTTP makes its own listener, so the first attempt
+// can lose a race with it: refused is retried until the proxy is up, and
+// anything else is a failure. The channel closes once the body has been read
+// to its end.
+func requestWhenUp(t *testing.T, method, addr, contentType, body string) (*http.Response, <-chan struct{}) {
+	t.Helper()
+	var resp *http.Response
+	for attempt := range 200 {
+		req, err := http.NewRequestWithContext(context.Background(), method, "http://"+addr+"/mcp", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err = http.DefaultClient.Do(req)
+		if err == nil {
+			break
+		}
+		if attempt == 199 {
+			t.Fatalf("the proxy never came up: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Before the target's Close, which waits for its handler, which waits on
+	// the proxy: cleanups run in reverse.
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+	return resp, drained
+}
+
+// timedSink stamps every envelope with when it arrived.
+type timedSink struct {
+	mu   sync.Mutex
+	seen []time.Time
+}
+
+func (s *timedSink) Emit(Envelope) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seen = append(s.seen, time.Now())
+}
+
+func (s *timedSink) Close() error { return nil }
+
+// after counts the envelopes that arrived after t. Nothing marks the end of a
+// goroutine that emitted nothing, so a zero from it catches a late frame rather
+// than proving there was none.
+func (s *timedSink) after(t time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, at := range s.seen {
+		if at.After(t) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestRunHTTPHoldsTheDoorForExchangesInFlight. Serve returns the moment
+// Shutdown closes the listener, while Shutdown is what waits for the exchanges
+// in flight, and RunHTTP used to return on the first. The caller then closed
+// the sink under handlers that were still recording, so the two seconds of
+// grace the shutdown names were never given, and the tail of a stream was lost
+// to a sink that had stopped counting drops.
+func TestRunHTTPHoldsTheDoorForExchangesInFlight(t *testing.T) {
+	backend, arrived, _ := streamTarget(t)
+	sink := &timedSink{}
+	addr := freeAddress(t)
+	stop, returned := runProxy(t, addr, backend.URL, sink, 0)
+	resp, drained := requestWhenUp(t, http.MethodGet, addr, "", "")
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream never reached the target")
+	}
+
+	stop()
+	// The stream is still open, so the exchange is still in flight, and the
+	// grace has two seconds to run.
+	select {
+	case <-returned:
+		t.Fatal("RunHTTP returned while an exchange was still in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Ending the stream ends the exchange, which is what the grace waits for.
+	ended := time.Now()
+	_ = resp.Body.Close()
+	select {
+	case at := <-returned:
+		// A clean stop does not sit out its grace. The exchange ended, and
+		// RunHTTP followed.
+		if took := at.Sub(ended); took >= httpStopGrace {
+			t.Fatalf("RunHTTP returned %s after the last exchange ended, so it waited out its grace", took)
+		}
+		// What the handler still had to record was recorded before the return.
+		time.Sleep(50 * time.Millisecond)
+		if late := sink.after(at); late != 0 {
+			t.Fatalf("%d frame(s) reached the sink after RunHTTP returned", late)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunHTTP did not return once the last exchange ended")
+	}
+	<-drained
+}
+
+// TestRunHTTPCutsWhatOutlastsTheGrace. Shutdown waits for the exchanges in
+// flight and gives up at its deadline, and giving up is all it does: it leaves
+// every connection as it found it. A stream the server never ends, a
+// subscription or a long call, then outlived RunHTTP on both sides of the
+// proxy, and went on recording into a sink the caller had closed.
+func TestRunHTTPCutsWhatOutlastsTheGrace(t *testing.T) {
+	backend, arrived, targetDone := streamTarget(t)
+	sink := &timedSink{}
+	const grace = 300 * time.Millisecond
+	addr := freeAddress(t)
+	stop, returned := runProxy(t, addr, backend.URL, sink, grace)
+	_, drained := requestWhenUp(t, http.MethodGet, addr, "", "")
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream never reached the target")
+	}
+
+	stoppedAt := time.Now()
+	stop()
+	var at time.Time
+	select {
+	case at = <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunHTTP did not return once the grace ran out")
+	}
+	// A stream that is still open is given the whole of the grace. Shutdown's
+	// deadline is a timer, so this is a bound the proxy cannot come in under.
+	if took := at.Sub(stoppedAt); took < grace {
+		t.Fatalf("RunHTTP returned %s after the stop, before the %s grace had run out", took, grace)
+	}
+	// Both sides are closed from the proxy, so the target's handler sees its
+	// request end, and the client's copy of the stream ends.
+	select {
+	case <-targetDone:
+	case <-time.After(2 * time.Second):
+		t.Error("the target was still streaming after RunHTTP returned")
+	}
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Error("the client was still connected after RunHTTP returned")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if late := sink.after(at); late != 0 {
+		t.Fatalf("%d frame(s) reached the sink after RunHTTP returned", late)
+	}
+}
+
+// TestRunHTTPDoesNotRecordItsOwnStopAsTheClientLeaving. The proxy records a
+// client that leaves an exchange before its answer, since on 2026-07-28 that is
+// how a client cancels. A stop of the proxy closes the same connection from the
+// other end, and the handler that watched it could not tell the two apart: it
+// reported the client leaving a call that mcpsnoop itself cut, and the call
+// read as cancelled when the capture ended. What happened is that it was open.
+func TestRunHTTPDoesNotRecordItsOwnStopAsTheClientLeaving(t *testing.T) {
+	backend, arrived, targetDone := streamTarget(t)
+	sink := &captureSink{}
+	addr := freeAddress(t)
+	stop, returned := runProxy(t, addr, backend.URL, sink, 300*time.Millisecond)
+	const request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"slow"}}`
+	requestWhenUp(t, http.MethodPost, addr, "application/json", request)
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the target")
+	}
+
+	stop()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunHTTP did not return once the grace ran out")
+	}
+	// The handler reports once it is cancelled, so it has to be cancelled
+	// before there is anything of its to read.
+	select {
+	case <-targetDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the target was still streaming, so no handler had been cancelled")
+	}
+	client := sink.byDir(ClientToServer)
+	if len(client) != 1 || client[0].Abandoned {
+		t.Fatalf("the client's side of the capture is %+v, want the request alone and no departure", client)
+	}
+}
+
+// TestHTTPDoesNotRecordAFrameACutStreamNeverFinished. On 2026-07-28 a client over
+// HTTP cancels by closing the stream its answer is coming on. A stream cut
+// inside an event, or inside a body, leaves a fragment the client never got as
+// one frame, and the taps used to hand it on as one. Not valid JSON, it read as
+// an invalid frame on the protocol channel, which is a warning, and a warning
+// fails a default check on a session that was clean. The departure is what
+// describes that exchange. An answer the target itself ended inside a frame is
+// the server's doing, and is recorded as it always was.
+func TestHTTPDoesNotRecordAFrameACutStreamNeverFinished(t *testing.T) {
+	const (
+		request  = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"slow"}}`
+		fragment = `{"jsonrpc":"2.0","id":7,"result":{"conte`
+	)
+	cases := []struct {
+		name        string
+		contentType string
+		prefix      string // the SSE field before the fragment, none for a plain body
+		clientCuts  bool   // the client closes the stream; otherwise the target ends it
+		recorded    bool   // whether the fragment is a frame in the capture
+		departures  int    // how many times the client's leaving is recorded
+	}{
+		// A stream the client closes before the answer passed is a departure. A
+		// plain body is the whole answer as far as the headers go, so the exchange
+		// is answered and the client leaving it is nothing to give up on.
+		{name: "an event the client cut", contentType: "text/event-stream", prefix: "data: ", clientCuts: true, departures: 1},
+		{name: "a body the client cut", contentType: "application/json", clientCuts: true},
+		{name: "an event the target ended", contentType: "text/event-stream", prefix: "data: ", recorded: true},
+		{name: "a body the target ended", contentType: "application/json", recorded: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", tc.contentType)
+				fmt.Fprint(w, tc.prefix+fragment)
+				w.(http.Flusher).Flush()
+				if tc.clientCuts {
+					<-release
+				}
+			}))
+			defer backend.Close()
+			target, _ := url.Parse(backend.URL)
+			sink := &captureSink{}
+			proxied := httpProxyHandler(target, emitterTo(sink))
+			done := make(chan struct{})
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				proxied.ServeHTTP(w, r)
+			}))
+			// Released before either server closes, since Close waits for every
+			// handler, and on a failure the proxy's can still be waiting on the
+			// target's, which waits on this.
+			defer close(release)
+			defer front.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL, strings.NewReader(request))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			// The fragment has come through before anything is cut or ended.
+			if got, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(tc.prefix+fragment)))); err != nil || string(got) != tc.prefix+fragment {
+				t.Fatalf("the client read %q, %v, want the fragment", got, err)
+			}
+			if tc.clientCuts {
+				cancel()
+			} else if _, err := io.ReadAll(resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the proxy never finished the exchange")
+			}
+
+			var fragments, departures int
+			for _, env := range sink.envs {
+				switch {
+				case env.Abandoned:
+					departures++
+				case env.Direction == ServerToClient && strings.Contains(string(env.Raw), "conte"):
+					fragments++
+				}
+			}
+			if departures != tc.departures {
+				t.Fatalf("recorded %d departures, want %d: %+v", departures, tc.departures, sink.byDir(ClientToServer))
+			}
+			if tc.recorded && fragments != 1 {
+				t.Fatalf("the fragment is in %d frames, want the one the target ended inside it", fragments)
+			}
+			if !tc.recorded && fragments != 0 {
+				t.Fatalf("recorded %d frame(s) the client never got whole: %+v", fragments, sink.byDir(ServerToClient))
+			}
+		})
 	}
 }
 
@@ -1074,5 +1724,102 @@ func TestHTTPTargetFragmentReachesNeitherTheServerNorTheLog(t *testing.T) {
 	meta := sink.byDir(DirectionMeta)
 	if len(meta) != 1 || strings.Contains(string(meta[0].Raw), "never-sent") {
 		t.Fatalf("meta = %+v, want exactly one frame with no fragment", meta)
+	}
+}
+
+// TestEveryFrameOfAnExchangeCarriesItsNumber. A 401 or a 502 carries no JSON-RPC
+// id, so without a number shared with the request it answers, the call it
+// refused stayed pending for the rest of the capture and read as hung. The
+// number has to reach every path a response can take, a plain body, a bodiless
+// status, a batch split into elements, and the proxy's own 502.
+func TestEveryFrameOfAnExchangeCarriesItsNumber(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(string(body), `"refuse"`):
+			w.Header().Set("WWW-Authenticate", `Bearer realm="mcp"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case strings.HasPrefix(string(body), "["):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"jsonrpc":"2.0","id":2,"result":{}},{"jsonrpc":"2.0","id":3,"result":{}}]`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		}
+	}))
+	u, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type frame struct {
+		dir         Direction
+		exchange    uint64
+		status      int
+		undelivered bool
+	}
+	var mu sync.Mutex
+	var frames []frame
+	front := httptest.NewServer(httpProxyHandler(u, func(dir Direction, _ []byte, rt route) {
+		mu.Lock()
+		frames = append(frames, frame{dir, rt.exchange, rt.status, rt.undelivered})
+		mu.Unlock()
+	}))
+	defer front.Close()
+
+	post := func(body string) {
+		t.Helper()
+		resp, err := http.Post(front.URL+"/mcp", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	post(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+	post(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"refuse"}}`)
+	post(`[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"ping"}]`)
+	// The target goes away, so the proxy answers this one itself.
+	target.Close()
+	post(`{"jsonrpc":"2.0","id":4,"method":"ping"}`)
+
+	mu.Lock()
+	defer mu.Unlock()
+	byExchange := make(map[uint64][]frame)
+	for _, f := range frames {
+		if f.exchange == 0 {
+			t.Fatalf("a frame carried no exchange number: %+v", f)
+		}
+		byExchange[f.exchange] = append(byExchange[f.exchange], f)
+	}
+	if len(byExchange) != 4 {
+		t.Fatalf("exchanges = %d, want one per request: %+v", len(byExchange), frames)
+	}
+	statuses := map[int]bool{}
+	for exchange, fs := range byExchange {
+		requests, responses := 0, 0
+		for _, f := range fs {
+			if f.dir == ClientToServer {
+				requests++
+			} else {
+				responses++
+				statuses[f.status] = true
+			}
+		}
+		if requests == 0 || responses == 0 {
+			t.Errorf("exchange %d has %d request and %d response frames, want both sides", exchange, requests, responses)
+		}
+	}
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusBadGateway} {
+		if !statuses[status] {
+			t.Errorf("no response with status %d was tied to its request: %+v", status, frames)
+		}
+	}
+	// The one request mcpsnoop never delivered, because the target was gone, is
+	// the one marked so, and its 502 is the only frame carrying the mark.
+	for _, f := range frames {
+		if f.undelivered != (f.status == http.StatusBadGateway) {
+			t.Errorf("frame %+v: undelivered should mark exactly the proxy's own 502 for a refused connection", f)
+		}
 	}
 }

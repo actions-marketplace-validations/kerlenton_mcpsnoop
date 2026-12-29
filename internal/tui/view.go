@@ -19,9 +19,19 @@ import (
 	"github.com/kerlenton/mcpsnoop/internal/paths"
 	"github.com/kerlenton/mcpsnoop/internal/proxy"
 	"github.com/kerlenton/mcpsnoop/internal/store"
+	"github.com/kerlenton/mcpsnoop/internal/wiretext"
 )
 
-func (m Model) View() string {
+// View is the frame bubbletea writes to the terminal. Everything in it went
+// through lipgloss, which only ever emits SGR sequences for colour and
+// attributes, so any other escape in the frame arrived in captured traffic.
+// renderSafe removes those. It is the backstop under the per-value quoting
+// below, so a panel added later cannot hand a server's cursor control or OSC 52
+// clipboard write to the terminal just because its author did not know to quote
+// the values it renders.
+func (m Model) View() string { return renderSafe(m.renderFrame()) }
+
+func (m Model) renderFrame() string {
 	if !m.ready {
 		return "starting mcpsnoop…"
 	}
@@ -187,7 +197,7 @@ func (m Model) footerHints() string {
 		if m.sessionReplayable() {
 			hs = append(hs, hint{"r", "replay"}, hint{"R", "edit + replay"})
 		}
-		hs = append(hs, hint{"c", "caps"}, hint{"s", "summary"}, hint{"/", "filter"}, hint{"p", "pause"}, hint{"?", "help"})
+		hs = append(hs, hint{"c", "caps"}, hint{"s", "summary"}, hint{"/", "filter"}, hint{"p", "pause"}, hint{"ctrl-l", "clear"}, hint{"?", "help"})
 	}
 	return m.hintsRow(hs)
 }
@@ -223,6 +233,13 @@ func (m Model) footerCounters() string {
 	// would let a reader believe it was.
 	if dropped := m.currentDroppedFrames(); dropped > 0 {
 		parts = append(parts, m.styles.faint.Render(fmt.Sprintf("%d older on disk", dropped)))
+	}
+	// Frames the user hid with ctrl-l. Same shape as the line above, frames that
+	// exist and are not on screen, and said with a number for the same reason: a
+	// bare "since clear" beside counts that are over the whole session reads as
+	// scoping them to the clear, which it does not.
+	if hidden := m.total - len(m.full); hidden > 0 {
+		parts = append(parts, m.styles.faint.Render(fmt.Sprintf("%d hidden by clear", hidden)))
 	}
 	// Multi round-trip operations the parking cap retired while they were still
 	// open. Warn rather than faint, because unlike the line above this one makes
@@ -453,7 +470,7 @@ func (m Model) renderSessionsTable(w, h int) string {
 				break
 			}
 		}
-		name := s.Label
+		name := safeCell(s.Label)
 		nameStyle := m.styles.neutral
 		// A one-character "!" marker flags a baseline error (red) or drift (yellow)
 		// without stealing width from the label. The full wording lives in the tool
@@ -467,7 +484,7 @@ func (m Model) renderSessionsTable(w, h int) string {
 		}
 		segs := []cell{seg(cellL(name, nameW), nameStyle)}
 		if showClient {
-			client := valueOr(m.clients[s.ID], "-")
+			client := safeCell(valueOr(m.clients[s.ID], "-"))
 			segs = append(segs, gap, seg(cellL(client, clientW), m.styles.dim))
 		}
 		segs = append(segs,
@@ -532,6 +549,8 @@ func (m Model) renderStreamTable(w, h int) string {
 	if len(m.timeline) == 0 {
 		if m.query != "" {
 			b.WriteString(m.styles.faint.Render(" no frames match /" + m.query))
+		} else if _, cleared := m.streamClearedThrough[m.streamSessionID]; cleared {
+			b.WriteString(m.styles.faint.Render(" stream cleared, waiting for new frames · esc brings the hidden ones back"))
 		} else {
 			b.WriteString(m.styles.faint.Render(" no frames yet"))
 		}
@@ -589,7 +608,17 @@ func (m Model) rowLine(segs []cell, w int, selected bool) string {
 // kind color, the tool name is bright, DUR and STATUS carry the verdict, and
 // DETAIL is uniformly faint (progress notifications aside).
 func (m Model) streamRow(e store.EventView, lay streamLayout) []cell {
+	// A stream row is one terminal row. Several values below come straight from
+	// the wire (tool/method/id, stderr, tool-error text, progress tokens), so quote
+	// control characters before any width calculation. Otherwise a newline can
+	// turn one logical frame into several physical rows and panelBox will clip a
+	// later selected frame as "… N more lines" even though window() kept it in
+	// the logical viewport.
 	c := m.streamCells(e)
+	if e.Kind == store.EventResponse && e.Call != nil && e.Call.ToolErr {
+		c.detail = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(c.detail)
+	}
+	c = c.safeForTable()
 	kind := m.kindStyle(e)
 
 	segs := []cell{
@@ -665,6 +694,27 @@ type streamCell struct {
 	time, dir, method, id, dur, status, detail string
 	tool                                       string       // tool name, rendered bright after the method
 	progress                                   *progressBar // set for a progress notification carrying a total
+}
+
+// safeForTable preserves the invariant that one streamCell renders as one
+// terminal row. safeCell quotes values containing control characters instead of
+// dropping data, which also makes terminal escape sequences visible rather than
+// executable. The inspector still uses the original frame and remains multiline.
+func (c streamCell) safeForTable() streamCell {
+	c.time = safeCell(c.time)
+	c.dir = safeCell(c.dir)
+	c.method = safeCell(c.method)
+	c.id = safeCell(c.id)
+	c.dur = safeCell(c.dur)
+	c.status = safeCell(c.status)
+	c.detail = safeCell(c.detail)
+	c.tool = safeCell(c.tool)
+	if c.progress != nil {
+		p := *c.progress
+		p.token = safeCell(p.token)
+		c.progress = &p
+	}
+	return c
 }
 
 type progressBar struct {
@@ -755,12 +805,36 @@ func (m Model) streamCells(e store.EventView) streamCell {
 		}
 	case store.EventInvalid:
 		c.dir, c.method, c.status = "!", "invalid rpc", "bad"
+		if e.HTTP2Switch {
+			// The client switched the connection to HTTP/2, which reads as that and
+			// not as a line of the server's that was not JSON. The observation
+			// below is the whole row.
+			c.method = "http/2"
+			break
+		}
 		if len(e.Raw) > 0 {
 			c.detail = string(e.Raw)
 		} else {
 			c.detail = e.Text
 		}
 	case store.EventTransport:
+		if e.Abandoned {
+			// The client left before its answer, which nothing else on the wire
+			// shows, and on 2026-07-28 it is how a client cancels. Labelled like a
+			// notifications/cancelled row when it settled the call.
+			c.dir, c.method, c.status = arrow(e.Dir), "closed", "ok"
+			c.detail = "the client left before the answer came back"
+			if e.Observation != "" {
+				c.detail = e.Observation
+			}
+			if e.Call != nil {
+				c.status = "cancel"
+				if e.Call.LateResult {
+					c.status = "late"
+				}
+			}
+			break
+		}
 		// Reading the status out loud is the whole point of this row: it exists
 		// because a 401 challenge and a 202 acknowledging a notification carry no
 		// body, so before this they produced nothing at all.
@@ -792,11 +866,10 @@ func (m Model) streamCells(e store.EventView) streamCell {
 	// structured flag (never failing check) but reads the same in the row.
 	if e.Truncated {
 		c.status = "warn"
-		const msg = "observed copy truncated at the frame cap, forwarding unaffected"
 		if c.detail == "" {
-			c.detail = msg
+			c.detail = truncatedNote
 		} else {
-			c.detail = msg + " · " + c.detail
+			c.detail = truncatedNote + " · " + c.detail
 		}
 	}
 	if e.Deprecated != "" {
@@ -1023,7 +1096,7 @@ func (m Model) renderHelp() string {
 		{"ctrl-f / ctrl-b", "page down or up"},
 		{"[ / ]", "previous or next session"},
 		{"enter", "open session or frame"},
-		{"esc", "back up or clear filter"},
+		{"esc", "back up, or lift a filter or a cleared view"},
 	}}
 	frameActions := helpGroup{"FRAME ACTIONS", [][2]string{
 		{"r", "replay the selected tool call"},
@@ -1034,6 +1107,7 @@ func (m Model) renderHelp() string {
 		{"i", "show interactions with per-hop timing"},
 		{"p", "pause or resume the stream"},
 		{"f", "toggle follow"},
+		{"ctrl-l", "clear the stream view, esc brings it back"},
 	}}
 	manage := helpGroup{"MANAGE", [][2]string{
 		{"y", "copy frame JSON or log path"},
@@ -1136,21 +1210,38 @@ func (m Model) inspectorBody() string {
 	}
 	e := m.full[m.inspect]
 	var b strings.Builder
+	// Both of these are wire bytes. A stderr line is whatever the server chose to
+	// log, which the spec allows to be any UTF-8, and prettyJSON hands back the
+	// original bytes when they are not valid JSON, which is exactly the traffic
+	// this tool exists to show. safeBody keeps them multiline and readable while
+	// making any escape sequence in them visible rather than executable.
 	if e.Text != "" {
-		b.WriteString(e.Text)
+		b.WriteString(safeBody(e.Text))
 		if len(e.Raw) > 0 {
 			b.WriteString("\n")
 		}
 	}
 	if len(e.Raw) > 0 {
-		b.WriteString(prettyJSON(e.Raw))
+		b.WriteString(safeBody(prettyJSON(e.Raw)))
 	}
 	// A frame whose body the live store released still has a row, a verdict and a
 	// place in the timeline, and saying nothing here would read as a server that
 	// sent an empty frame. The log on disk is untouched.
+	// The notes below are plain text. The body is numbered and highlighted as wire
+	// text, which strips control characters, so a note styled here showed its
+	// colour codes as text and broke the wrapping.
 	if e.BodyReleased {
-		b.WriteString(m.styles.dim.Render(
-			"body released to stay inside the live memory budget; open the session log to read it"))
+		b.WriteString("body released to stay inside the live memory budget; open the session log to read it")
+	}
+	// A frame with nothing to show, an HTTP status with no body or the client
+	// leaving an exchange, says so, rather than showing an empty first line that
+	// reads as a body that failed to load.
+	if e.Text == "" && len(e.Raw) == 0 && !e.BodyReleased {
+		note := "no body"
+		if e.Abandoned {
+			note = "no message of its own, mcpsnoop records the client leaving the exchange before its answer came back"
+		}
+		b.WriteString(note)
 	}
 	return b.String()
 }
@@ -1168,55 +1259,126 @@ func (m Model) inspectorHeader(w int) string {
 	parts := []string{m.styles.dim.Render(dirLabel(e.Dir))}
 	if e.Call != nil {
 		if e.Call.Method != "" {
-			parts = append(parts, m.styles.req.Render(e.Call.Method))
+			parts = append(parts, m.styles.req.Render(safeCell(e.Call.Method)))
 		}
-		parts = append(parts, m.styles.dim.Render("id "+e.Call.ID),
-			m.styles.dim.Render(e.Call.Duration().Round(time.Millisecond).String()))
+		parts = append(parts, m.styles.dim.Render("id "+safeCell(e.Call.ID)))
+		if d, known := inspectorDuration(*e.Call); known {
+			parts = append(parts, m.styles.dim.Render(d.Round(time.Millisecond).String()))
+		}
 	}
 	if c.status != "" {
-		parts = append(parts, m.statusStyle(e).Render(c.status))
+		parts = append(parts, m.statusStyle(e).Render(safeCell(c.status)))
 	}
 	left := m.styles.infoVal.Render(fmt.Sprintf("FRAME %d/%d", m.inspect+1, len(m.full))) + "  " + strings.Join(parts, sep)
 	right := m.pairWidget() + sep + m.styles.faint.Render(e.TS.Format("15:04:05.000"))
 	head := bar(w, left, right)
 	// A second chrome line carries the Streamable HTTP request headers (SEP-2243
-	// routing and parameter headers plus MCP-Protocol-Version) verbatim when the
-	// request had them, so the busy meta line stays readable and older transports
-	// show nothing. overlayHeaderH tracks the extra line.
+	// routing and parameter headers plus MCP-Protocol-Version) when the request had
+	// them. Wire-supplied values are quoted when they contain controls so this fixed
+	// chrome cannot grow extra terminal rows. overlayHeaderH tracks the extra line.
 	if hasTransportMeta(e) {
 		var rp []string
 		if e.MCPMethod != "" {
-			rp = append(rp, m.styles.dim.Render("Mcp-Method ")+m.styles.neutral.Render(e.MCPMethod))
+			rp = append(rp, m.styles.dim.Render("Mcp-Method ")+m.styles.neutral.Render(safeCell(e.MCPMethod)))
 		}
 		if e.MCPName != "" {
-			rp = append(rp, m.styles.dim.Render("Mcp-Name ")+m.styles.neutral.Render(e.MCPName))
+			rp = append(rp, m.styles.dim.Render("Mcp-Name ")+m.styles.neutral.Render(safeCell(e.MCPName)))
 		}
 		if e.MCPProtocolVersion != "" {
-			rp = append(rp, m.styles.dim.Render("MCP-Protocol-Version ")+m.styles.neutral.Render(e.MCPProtocolVersion))
+			rp = append(rp, m.styles.dim.Render("MCP-Protocol-Version ")+m.styles.neutral.Render(safeCell(e.MCPProtocolVersion)))
 		}
 		for _, header := range e.MCPParamHeaders {
-			rp = append(rp, m.styles.dim.Render(header.Name+" ")+m.styles.neutral.Render(header.Value))
+			rp = append(rp, m.styles.dim.Render(safeCell(header.Name)+" ")+m.styles.neutral.Render(safeCell(header.Value)))
 		}
 		if e.HTTPStatus != 0 {
 			rp = append(rp, m.styles.dim.Render("HTTP ")+m.styles.neutral.Render(fmt.Sprintf("%d %s", e.HTTPStatus, http.StatusText(e.HTTPStatus))))
 		}
 		if e.AuthChallenge != "" {
-			rp = append(rp, m.styles.dim.Render("WWW-Authenticate ")+m.styles.neutral.Render(e.AuthChallenge))
+			rp = append(rp, m.styles.dim.Render("WWW-Authenticate ")+m.styles.neutral.Render(safeCell(e.AuthChallenge)))
 		}
 		head += "\n" + bar(w, strings.Join(rp, sep), "")
+	}
+	if verdicts := m.inspectorVerdicts(e, w); len(verdicts) > 0 {
+		head += "\n" + strings.Join(verdicts, "\n")
 	}
 	return head
 }
 
-// inspectorHeaderH is the number of fixed chrome lines above the inspector body:
-// the meta line, plus a routing-headers line when the inspected frame has them.
-func (m Model) inspectorHeaderH() int {
-	if m.inspect >= 0 && m.inspect < len(m.full) {
-		if hasTransportMeta(m.full[m.inspect]) {
-			return 2
+// inspectorDuration is how long the call ran, as far as the capture says. A call
+// cancelled with no answer ran until it was cancelled, and Duration reports zero
+// for it, which the header printed as a call that took no time at all.
+func inspectorDuration(c store.CallView) (time.Duration, bool) {
+	if c.State == store.Cancelled && !c.LateResult {
+		if c.CancelledAt.IsZero() || c.Start.IsZero() {
+			return 0, false
+		}
+		return c.CancelledAt.Sub(c.Start), true
+	}
+	return c.Duration(), true
+}
+
+// truncatedNote is how a frame whose observed copy hit the frame cap is described,
+// in the stream and in the inspector alike.
+const truncatedNote = "observed copy truncated at the frame cap, forwarding unaffected"
+
+// maxVerdictLines bounds the verdict lines above the inspector body, so a frame
+// carrying a great many warnings still leaves room for the body it describes.
+const maxVerdictLines = 8
+
+// inspectorVerdicts are what mcpsnoop concluded about the inspected frame, its
+// protocol warning, a truncated copy, a deprecation, a cache refetch and an
+// observation, one labelled entry each and wrapped to w. The stream carries them
+// in a column that cuts a long one short, and the body below is the frame's own
+// bytes, so without these lines a warning longer than the column could not be
+// read anywhere in the TUI.
+func (m Model) inspectorVerdicts(e store.EventView, w int) []string {
+	const labelW = 13 // "observation" and two spaces
+	var out []string
+	add := func(label, text string, style lipgloss.Style) {
+		if text == "" {
+			return
+		}
+		for i, line := range strings.Split(softWrap(safeCell(text), max(w-labelW, 1)), "\n") {
+			head := strings.Repeat(" ", labelW)
+			if i == 0 {
+				head = m.styles.dim.Render(cellL(label, labelW))
+			}
+			out = append(out, head+style.Render(line))
 		}
 	}
-	return 1
+	// Invalid frames are explained by what they are, as in the stream.
+	if e.Kind != store.EventInvalid {
+		add("warning", e.Warning, m.styles.warn)
+	}
+	if e.Truncated {
+		add("truncated", truncatedNote, m.styles.warn)
+	}
+	add("deprecated", e.Deprecated, m.styles.warn)
+	add("cache", e.CacheStaleRefetch, m.styles.warn)
+	add("observation", e.Observation, m.styles.neutral)
+	if len(out) > maxVerdictLines {
+		out = append(out[:maxVerdictLines-1], strings.Repeat(" ", labelW)+
+			m.styles.dim.Render("… the rest is in the export, which carries every frame's warning whole"))
+	}
+	return out
+}
+
+// inspectorHeaderH is the number of fixed chrome lines above the inspector body,
+// the meta line, a routing-headers line when the inspected frame has them, and
+// one line per wrapped verdict.
+func (m Model) inspectorHeaderH() int {
+	if m.inspect < 0 || m.inspect >= len(m.full) {
+		return 1
+	}
+	e := m.full[m.inspect]
+	h := 1
+	if hasTransportMeta(e) {
+		h++
+	}
+	// Sized at the width the header is drawn at, which overlayDims gives without
+	// depending on this height.
+	w, _ := m.overlayDims()
+	return h + len(m.inspectorVerdicts(e, w))
 }
 
 // hasTransportMeta reports whether a frame carries a second chrome line. The
@@ -1791,13 +1953,43 @@ func (m Model) definitionDriftSection(drift store.ToolDrift, width int) string {
 	// Driven by store.ToolDriftKinds, not a literal table: a kind missing here
 	// while Count sees it lights the drift marker over a panel that says nothing
 	// is wrong, which is worse than not detecting it.
+	indent := strings.Repeat(" ", driftLabelW)
 	for _, kind := range store.ToolDriftKinds {
 		names := drift.Names(kind)
 		if len(names) == 0 {
 			continue
 		}
-		indent := strings.Repeat(" ", driftLabelW)
-		lines = append(lines, m.styles.dim.Render(cellL(driftRowLabel(kind), driftLabelW))+m.styles.warn.Render(wrapWords(names, indent, width)))
+		// A new slice, since Names hands back the drift's own, and every name went
+		// through safeCell because the server chose it.
+		shown := make([]string, len(names))
+		for i, name := range names {
+			shown[i] = safeCell(name)
+		}
+		lines = append(lines, m.styles.dim.Render(cellL(driftRowLabel(kind), driftLabelW))+m.styles.warn.Render(wrapWords(shown, indent, width)))
+	}
+	// Which way the annotations moved, loosening first. A tool that now claims less
+	// than it was approved with is what can switch off a client's confirmation, so
+	// it carries the warning colour and the other direction does not.
+	shifted := make([]string, 0, len(drift.Shifts))
+	for name := range drift.Shifts {
+		shifted = append(shifted, name)
+	}
+	slices.Sort(shifted)
+	for _, loosened := range []bool{true, false} {
+		label, style := "tightened", m.styles.dim
+		if loosened {
+			label, style = "loosened", m.styles.warn
+		}
+		for _, name := range shifted {
+			changes := drift.Shifts[name].Tightened
+			if loosened {
+				changes = drift.Shifts[name].Loosened
+			}
+			for _, c := range changes {
+				words := []string{safeCell(name), c.Hint, safeCell(c.From), "→", safeCell(c.To)}
+				lines = append(lines, m.styles.dim.Render(cellL(label, driftLabelW))+style.Render(wrapWords(words, indent, width)))
+			}
+		}
 	}
 	if len(drift.Unverified) > 0 {
 		// Not drift and not an error. The baseline predates these fields, so we
@@ -1807,7 +1999,6 @@ func (m Model) definitionDriftSection(drift store.ToolDrift, width int) string {
 		for _, kind := range drift.Unverified {
 			kinds = append(kinds, driftRowLabel(kind))
 		}
-		indent := strings.Repeat(" ", driftLabelW)
 		lines = append(lines, m.styles.dim.Render(cellL("not covered", driftLabelW))+
 			m.styles.dim.Render(wrapWords(kinds, indent, width)))
 	}
@@ -1878,17 +2069,18 @@ func formatLatency(d time.Duration) string {
 	}
 }
 
-// definitionCostLine states the fixed half of the context bill: what this
-// server's tool list weighs before a single call is made. An unfinished
-// tools/list reports a floor and says so, since presenting a partial sum as the
-// total is the one way this number could mislead.
+// definitionCostLine states what this server's tool list weighs before a
+// single call is made: everything the server sent, and the part of it that the
+// clients measured for this hand to the model. An unfinished tools/list reports
+// a floor and says so, since presenting a partial sum as the total is the one
+// way these numbers could mislead.
 func (m Model) definitionCostLine(cost store.ToolListCost) string {
 	tools := "tools"
 	if cost.Tools == 1 {
 		tools = "tool"
 	}
 	value := fmt.Sprintf("%d %s · %s", cost.Tools, tools, formatBytesProse(int64(cost.Bytes)))
-	note := " of tool definitions, paid on every conversation"
+	note := fmt.Sprintf(" of tool definitions, %s of it name, description and input schema", formatBytesProse(int64(cost.ModelBytes)))
 	style := m.styles.neutral
 	if !cost.Complete {
 		value = fmt.Sprintf("%d %s · %s so far", cost.Tools, tools, formatBytesProse(int64(cost.Bytes)))
@@ -2347,12 +2539,14 @@ func (m Model) onboardingCard() string {
 }
 
 // frameText is the copy-to-clipboard payload for a frame, pretty JSON, or the
-// raw stderr line.
+// stderr line. This one does not reach the terminal through View, so it carries
+// its own escaping: pasting a captured escape sequence into a shell, an issue or
+// another terminal would run it there instead.
 func frameText(e store.EventView) string {
 	if len(e.Raw) > 0 {
-		return prettyJSON(e.Raw)
+		return safeBody(prettyJSON(e.Raw))
 	}
-	return e.Text
+	return safeBody(e.Text)
 }
 
 func prettyJSON(raw json.RawMessage) string {
@@ -2624,8 +2818,114 @@ func (m Model) interactContent() string {
 // character for the same reason, and the inventory and stats tables quote rather
 // than drop one so the value stays recoverable.
 func safeCell(s string) string {
-	if strings.ContainsFunc(s, unicode.IsControl) {
-		return strconv.Quote(s)
+	// wiretext.OneLine quotes everything strconv.Quote escapes rather than control
+	// characters alone, which is what keeps a bidi control or a zero-width
+	// formatter from drawing one tool name as another. A wire debugger that shows
+	// one thing while the bytes say another has failed at the only job it has.
+	return wiretext.OneLine(s)
+}
+
+// safeBody is safeCell for text that is allowed to be more than one row. Quoting
+// the whole value would collapse a payload into one unreadable line, so newlines
+// survive and every other non-printable rune is escaped where it stands. Callers
+// pass unstyled wire text, never a string lipgloss has already rendered.
+func safeBody(s string) string {
+	if !strings.ContainsFunc(s, unsafeInBody) {
+		return s
 	}
-	return s
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for _, r := range s {
+		if !unsafeInBody(r) {
+			b.WriteRune(r)
+			continue
+		}
+		q := strconv.QuoteRune(r)
+		b.WriteString(q[1 : len(q)-1]) // the escape itself, without the quote marks
+	}
+	return b.String()
+}
+
+func unsafeInBody(r rune) bool { return r != '\n' && !strconv.IsPrint(r) }
+
+// renderSafe keeps the SGR sequences lipgloss emits and drops every other escape
+// sequence, along with the control characters that are not the newlines
+// separating the frame's own rows. Captured traffic can carry cursor control and
+// screen erase, which corrupt the display, and OSC 52, which writes the user's
+// system clipboard. None of it may reach the terminal as bytes.
+//
+// It also drops the bidi controls, which reorder the glyphs that follow them and
+// so let a server name a tool to render as a different tool. Dropping is the only
+// option available this late, because the frame has already been padded and
+// truncated to its columns, and escaping a rune into six visible characters here
+// would shift every cell after it. Removing them costs no width, since they draw
+// nothing. Nothing is hidden by this: safeCell quotes them in table cells and
+// safeBody escapes them in the inspector, both of which run before the layout.
+func renderSafe(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == escByte:
+			n, keep := scanEscape(s[i:])
+			if keep {
+				b.WriteString(s[i : i+n])
+			}
+			i += n
+		case c == '\n':
+			b.WriteByte(c)
+			i++
+		case c < 0x20 || c == 0x7f:
+			i++ // C0 and DEL
+		case c < utf8.RuneSelf:
+			b.WriteByte(c)
+			i++
+		default:
+			r, n := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsControl(r) && !unicode.Is(unicode.Bidi_Control, r) {
+				b.WriteString(s[i : i+n])
+			}
+			i += n
+		}
+	}
+	return b.String()
+}
+
+const escByte = 0x1b
+
+// scanEscape measures the escape sequence at the front of s, which starts with
+// ESC, and reports whether it may be kept. Only SGR survives, because colour and
+// attributes are the whole of what the styling layer emits. A malformed sequence
+// is consumed up to the byte that broke it and the scan resumes there, so one
+// bad byte from the wire cannot swallow the rest of the frame.
+func scanEscape(s string) (n int, keep bool) {
+	if len(s) < 2 {
+		return len(s), false
+	}
+	switch s[1] {
+	case '[': // CSI, parameter bytes then intermediate bytes then one final byte
+		i := 2
+		for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3f {
+			i++
+		}
+		for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+			i++
+		}
+		if i >= len(s) || s[i] < 0x40 || s[i] > 0x7e {
+			return i, false // unterminated or malformed, resume at the offending byte
+		}
+		return i + 1, s[i] == 'm'
+	case ']', 'P', 'X', '^', '_': // OSC, DCS, SOS, PM and APC run until BEL or ST
+		for i := 2; i < len(s); i++ {
+			if s[i] == 0x07 {
+				return i + 1, false
+			}
+			if s[i] == escByte && i+1 < len(s) && s[i+1] == '\\' {
+				return i + 2, false
+			}
+		}
+		return len(s), false // unterminated, and a terminal would swallow the rest too
+	default:
+		return 2, false // a two-byte escape
+	}
 }

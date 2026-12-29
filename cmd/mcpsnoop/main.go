@@ -1,4 +1,5 @@
-// Command mcpsnoop is a transparent proxy debugger for MCP traffic.
+// Command mcpsnoop records the real MCP traffic between an AI client and its
+// servers, to watch live, to gate in CI and to export as OpenTelemetry.
 //
 // Two modes in one binary.
 //
@@ -176,12 +177,20 @@ type traceOptions struct {
 	OTLPHeaders  http.Header
 }
 
-func parseTraceOptions(endpoint string, headers otlpHeadersFlag) (traceOptions, error) {
+func parseTraceOptions(endpoint string, headers otlpHeadersFlag, noTrace bool) (traceOptions, error) {
 	if endpoint == "" {
 		if len(headers) != 0 {
 			return traceOptions{}, errors.New("--otlp-header requires --otlp-endpoint")
 		}
 		return traceOptions{}, nil
+	}
+	// no-trace turns every observer off, the OTLP sink among them, so the two
+	// together used to run and send nothing without a word. Refused instead,
+	// since whoever passed an endpoint wanted spans and would otherwise go looking
+	// for a fault in their collector. It can come from .mcpsnoop.toml as well as
+	// the flag, and the message names both.
+	if noTrace {
+		return traceOptions{}, errors.New("--otlp-endpoint has nothing to send with no-trace set, by flag or in .mcpsnoop.toml, since no-trace turns every observer off")
 	}
 	u, err := url.ParseRequestURI(endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -211,7 +220,20 @@ var (
 	runHubFn     = runHub
 	runHTTPFn    = proxy.RunHTTP
 	runOpenTUIFn = tui.RunOpen
+	checkLogFn   = runCheckOnLog
+	reportFileFn = os.OpenFile
 )
+
+// shimLogPath is the session log the last shim run wrote. The --check flag
+// names that file in the check it runs the moment the server exits, rather
+// than the newest log in the sessions directory, which a second shim running
+// beside the first could have replaced by then.
+var shimLogPath string
+
+// shimSessionID is the session the last shim run wrote. Its --check reads that
+// session and no other, since a --trace-file is appended to and may hold the
+// sessions of earlier runs.
+var shimSessionID string
 
 // exitCode carries a command's process exit code out through cobra's error
 // return so main can hand it to os.Exit unchanged.
@@ -249,7 +271,10 @@ func newRootCmd() *cobra.Command {
 		label, traceFile       string
 		otlpEndpoint           string
 		metricsListen          string
+		checkFormat, failOn    string
+		reportPath             string
 		noTrace, redactSecrets bool
+		afterCheck             bool
 		redactKeys             redactKeysFlag
 		redactValues           redactValuesFlag
 		redactPaths            redactPathsFlag
@@ -258,12 +283,19 @@ func newRootCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "mcpsnoop [flags] -- <server command> [args...]",
-		Short: "Wireshark for MCP, a transparent proxy and TUI for debugging MCP traffic",
-		Long: `mcpsnoop is a transparent proxy debugger for MCP traffic.
+		Short: "Wireshark for MCP, the real traffic between your AI client and your MCP servers",
+		Long: `mcpsnoop sits between your AI client and your MCP server and records every
+JSON-RPC frame they exchange, with no change to either side. Watch it live in
+the TUI, fail CI on what it finds with check, or send it to a tracing backend as
+OpenTelemetry spans.
 
 Wrap your server with "mcpsnoop -- <server command>" and it forwards stdio byte
 for byte while tracing every JSON-RPC frame. Run "mcpsnoop" with no arguments to
 open the live TUI that collects traffic from every shim and past sessions.
+
+Add --check to a wrapped command to check the session as soon as the server
+exits and to exit with the check's code, which is how a script or an agent gets a
+verdict from one run without a terminal.
 
 Repeated shim flags can live in a .mcpsnoop.toml file in the current directory.`,
 		Version:      appVersion(),
@@ -273,6 +305,11 @@ Repeated shim flags can live in a .mcpsnoop.toml file in the current directory.`
 			if len(args) == 0 {
 				if historyLimit < 0 {
 					return errors.New("--history-limit must be non-negative")
+				}
+				// Said before the TUI opens, which would take the flags and say
+				// nothing about them.
+				if afterCheck || checkFormat != "" || failOn != "" || reportPath != "" {
+					return errors.New("--check, --format, --fail-on and --report need a wrapped command")
 				}
 				return codeOf(runHubFn(historyLimit, metricsListen))
 			}
@@ -284,18 +321,38 @@ Repeated shim flags can live in a .mcpsnoop.toml file in the current directory.`
 				fmt.Fprintln(os.Stderr, "mcpsnoop:", err)
 				return exitCode(1)
 			}
-			applyConfig(cmd.Flags(), cfg, ok, &label, &traceFile, &noTrace, &redactSecrets, &redactKeys, &redactValues, &redactPaths)
+			applyConfig(cmd.Flags(), cfg, ok, &label, &traceFile, &noTrace, &redactSecrets, &redactKeys, &redactValues, &redactPaths, cmd.ErrOrStderr())
 			// After applyConfig, so a label from a shared .mcpsnoop.toml is held
 			// to the same rule as the flag.
 			if err := paths.CheckLabel(label); err != nil {
 				fmt.Fprintln(os.Stderr, "mcpsnoop:", err)
 				return exitCode(2)
 			}
-			trace, err := parseTraceOptions(otlpEndpoint, otlpHeaders)
+			trace, err := parseTraceOptions(otlpEndpoint, otlpHeaders, noTrace)
 			if err != nil {
 				return err
 			}
-			return codeOf(runShimFn(args, label, traceFile, noTrace, redactConfig(redactSecrets, redactKeys, redactValues, redactPaths), trace))
+			if !afterCheck && (checkFormat != "" || failOn != "" || reportPath != "") {
+				return errors.New("--format, --fail-on and --report need --check on a wrapped command")
+			}
+			// Said before the server starts, since a run that cannot end in a
+			// verdict should not begin.
+			if afterCheck && noTrace {
+				return errors.New("--check has nothing to read, tracing is off")
+			}
+			shimLogPath, shimSessionID = "", ""
+			code := runShimFn(args, label, traceFile, noTrace, redactConfig(redactSecrets, redactKeys, redactValues, redactPaths), trace)
+			if !afterCheck {
+				return codeOf(code)
+			}
+			// A server that failed is the finding. Its exit code says so, and a
+			// check of whatever reached the trace before it died would only
+			// repeat it in other words or pass on a session that never was one.
+			if code != 0 {
+				fmt.Fprintf(os.Stderr, "mcpsnoop: server exited with code %d, check skipped\n", code)
+				return codeOf(code)
+			}
+			return codeOf(checkLogFn(shimLogPath, shimSessionID, checkFormat, failOn, reportPath))
 		},
 	}
 	flags := cmd.Flags()
@@ -311,11 +368,15 @@ Repeated shim flags can live in a .mcpsnoop.toml file in the current directory.`
 	flags.Var(&redactValues, "redact-value", "regular expression to scrub inside observed string values, stderr, and non-JSON text, repeatable")
 	flags.Var(&redactPaths, "redact-path", "JSONPath selecting values to scrub in saved trace payloads, repeatable")
 	flags.IntVar(&historyLimit, "history-limit", hub.DefaultBackfillLimit, "maximum session logs to load in the TUI, 0 loads all")
+	flags.BoolVar(&afterCheck, "check", false, "after the wrapped server exits, check the session just recorded and exit with the check's code; skipped when the server exits non-zero")
+	flags.StringVar(&failOn, "fail-on", "", "with --check, signals to fail on, comma separated; defaults to what check itself uses")
+	flags.StringVar(&checkFormat, "format", "", "with --check, output format of the check, one of text, junit, sarif, or json (default \"text\")")
+	flags.StringVar(&reportPath, "report", "", "with --check, write the check report to this file; without it the report goes to stderr, beside the server's own stderr")
 	// Stop parsing at the first positional so the wrapped command keeps its flags.
 	flags.SetInterspersed(false)
 
 	cmd.SetVersionTemplate("mcpsnoop {{.Version}}\n")
-	cmd.AddCommand(newHTTPCmd(), newExportCmd(), newCheckCmd(), newBaselineCmd(), newDiffCmd(), newOpenCmd(), newPruneCmd(), newInventoryCmd(), newStatsCmd(), newWrapCmd(), newUnwrapCmd(), newRemoteCmd(), newDemoCmd(), newVersionCmd())
+	cmd.AddCommand(newHTTPCmd(), newExportCmd(), newCheckCmd(), newBaselineCmd(), newDiffCmd(), newOpenCmd(), newMockCmd(), newReplayCmd(), newPruneCmd(), newInventoryCmd(), newStatsCmd(), newClientsCmd(), newWrapCmd(), newUnwrapCmd(), newRemoteCmd(), newDemoCmd(), newVersionCmd())
 	return cmd
 }
 
@@ -649,6 +710,9 @@ func runShim(command []string, label, traceFile string, noTrace bool, redaction 
 	sessionID := newSessionID(label)
 
 	sink, file := traceSink(sessionID, traceFile, noTrace, redaction, trace)
+	// What a stop left out of the capture is a hole in the saved trace too, and
+	// reaches the file sink, which never saw those frames, through no counter.
+	unrecorded := 0
 	defer func() {
 		_ = sink.Close()
 		// Only the file sink losing an envelope leaves a hole in the saved trace,
@@ -656,7 +720,7 @@ func runShim(command []string, label, traceFile string, noTrace bool, redaction 
 		// buffer on every ordinary run, and saying the trace is incomplete then
 		// spent the one signal that means the capture cannot be trusted.
 		if file != nil {
-			if n := file.Dropped(); n > 0 {
+			if n := file.Dropped() + uint64(unrecorded); n > 0 {
 				fmt.Fprintf(os.Stderr, "mcpsnoop: dropped %d envelope(s), the saved trace is incomplete\n", n)
 			}
 		}
@@ -668,12 +732,14 @@ func runShim(command []string, label, traceFile string, noTrace bool, redaction 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	code, err := proxy.RunStdio(ctx, proxy.StdioConfig{
+	run, err := proxy.RunStdio(ctx, proxy.StdioConfig{
 		Command:   command,
 		Label:     label,
 		SessionID: sessionID,
 		Sink:      sink,
 	})
+	unrecorded = run.Unrecorded
+	code := run.ExitCode
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mcpsnoop: %v\n", err)
 		if code == 0 {
@@ -683,8 +749,54 @@ func runShim(command []string, label, traceFile string, noTrace bool, redaction 
 	return code
 }
 
-// traceSink builds the shared sink, a durable per-session JSONL log plus a
-// best-effort live stream to the hub. Returns a no-op sink when disabled.
+// runCheckOnLog runs the check subcommand on one session and returns its exit
+// code: 0 when the check passed, 1 when a gated signal failed, 2 when the check
+// could not run. An empty log path lets the check read the newest session, and
+// an empty session ID every session the log holds.
+//
+// A named session is the only one checked, and the check refuses when the log
+// does not hold it. A trace file is appended to, so it may hold the sessions of
+// earlier runs, and a verdict on those would be a verdict on runs that are over.
+func runCheckOnLog(logPath, sessionID, format, failOn, reportPath string) int {
+	var args []string
+	if logPath != "" {
+		args = append(args, logPath)
+	}
+	if format != "" {
+		args = append(args, "--format", format)
+	}
+	if failOn != "" {
+		args = append(args, "--fail-on", failOn)
+	}
+	check := newCheckCmdFor(sessionID)
+	check.SetArgs(args)
+	check.SilenceErrors = true
+	check.SilenceUsage = true
+	check.SetOut(os.Stderr)
+	check.SetErr(os.Stderr)
+	if reportPath != "" {
+		if err := os.MkdirAll(filepath.Dir(reportPath), 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "mcpsnoop: --report: %v\n", err)
+			return 2
+		}
+		f, err := reportFileFn(reportPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mcpsnoop: --report: %v\n", err)
+			return 2
+		}
+		check.SetOut(f)
+	}
+	switch err := check.Execute().(type) {
+	case nil:
+		return 0
+	case exitCode:
+		return int(err)
+	default:
+		fmt.Fprintln(os.Stderr, "mcpsnoop:", err)
+		return 1
+	}
+}
+
 // traceSink builds the fan-out of sinks a proxy run writes to. The second return
 // is the durable file sink alone, because only that one losing an envelope makes
 // the capture incomplete. The live socket fills its buffer whenever no hub is
@@ -697,11 +809,18 @@ func traceSink(sessionID, traceFile string, noTrace bool, redaction proxy.Redact
 	}
 	if traceFile == "" {
 		traceFile = paths.SessionLogPath(sessionID)
+	} else {
+		// A trace file named for CI usually sits in a directory the job has not
+		// made yet, and failing to open it only costs a warning on the server's
+		// stderr, which a client keeps out of sight. The check after the run then
+		// finds no capture, far from the cause, so the directory is made here.
+		_ = os.MkdirAll(filepath.Dir(traceFile), 0o700)
 	}
 	var (
 		sinks []proxy.Sink
 		file  proxy.DropCounter
 	)
+	shimLogPath, shimSessionID = traceFile, sessionID
 	if f, err := os.OpenFile(traceFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "mcpsnoop: cannot open trace file %q: %v (continuing without file trace)\n", traceFile, err)
 	} else {
@@ -734,6 +853,7 @@ func traceSink(sessionID, traceFile string, noTrace bool, redaction proxy.Redact
 func newHTTPCmd() *cobra.Command {
 	var (
 		target, listen, label  string
+		traceFile              string
 		otlpEndpoint           string
 		noTrace, redactSecrets bool
 		redactKeys             redactKeysFlag
@@ -751,7 +871,7 @@ func newHTTPCmd() *cobra.Command {
 				fmt.Fprintln(os.Stderr, "mcpsnoop http:", err)
 				return exitCode(1)
 			}
-			applyConfig(cmd.Flags(), cfg, ok, &label, nil, &noTrace, &redactSecrets, &redactKeys, &redactValues, &redactPaths)
+			applyConfig(cmd.Flags(), cfg, ok, &label, nil, &noTrace, &redactSecrets, &redactKeys, &redactValues, &redactPaths, cmd.ErrOrStderr())
 			if err := paths.CheckLabel(label); err != nil {
 				fmt.Fprintln(os.Stderr, "mcpsnoop http:", err)
 				return exitCode(2)
@@ -760,7 +880,7 @@ func newHTTPCmd() *cobra.Command {
 				fmt.Fprintln(os.Stderr, "mcpsnoop http: --target is required")
 				return exitCode(2)
 			}
-			trace, err := parseTraceOptions(otlpEndpoint, otlpHeaders)
+			trace, err := parseTraceOptions(otlpEndpoint, otlpHeaders, noTrace)
 			if err != nil {
 				return err
 			}
@@ -774,7 +894,7 @@ func newHTTPCmd() *cobra.Command {
 			}
 			sessionID := newSessionID(lbl)
 
-			sink, file := traceSink(sessionID, "", noTrace, redactConfig(redactSecrets, redactKeys, redactValues, redactPaths), trace)
+			sink, file := traceSink(sessionID, traceFile, noTrace, redactConfig(redactSecrets, redactKeys, redactValues, redactPaths), trace)
 			defer func() {
 				_ = sink.Close()
 				if file != nil {
@@ -806,6 +926,7 @@ func newHTTPCmd() *cobra.Command {
 	f.StringVar(&target, "target", "", "real MCP server endpoint, for example http://localhost:3000/mcp (required)")
 	f.StringVar(&listen, "listen", ":7000", "address to listen on")
 	f.StringVar(&label, "label", "", "server label shown in the TUI, defaults to the target host")
+	f.StringVar(&traceFile, "trace-file", "", "override the JSONL trace path, defaults to the well-known session log")
 	f.StringVar(&otlpEndpoint, "otlp-endpoint", "", "stream completed calls to an OTLP/HTTP JSON traces endpoint")
 	f.Var(&otlpHeaders, "otlp-header", "HTTP header for OTLP delivery as Name=Value, repeatable")
 	f.BoolVar(&noTrace, "no-trace", false, "disable tracing, pure passthrough")

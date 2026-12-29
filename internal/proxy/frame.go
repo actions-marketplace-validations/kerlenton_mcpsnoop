@@ -102,6 +102,23 @@ type Envelope struct {
 	// uniqueness to the sender, so two conforming clients both starting at id 1
 	// were reported for reusing an id in flight.
 	ConnID string `json:"conn_id,omitempty"`
+	// Exchange numbers the HTTP request this frame belongs to, the same on the
+	// request and on every frame of its response, so a response with no JSON-RPC
+	// message of its own, a 401 or a gateway's 502, can still be tied to the call
+	// it answered. ConnID cannot do that, since one connection carries one request
+	// after another. Zero on stdio and in a log written before mcpsnoop recorded it.
+	Exchange uint64 `json:"exchange,omitempty"`
+	// Undelivered marks mcpsnoop's own 502 for a request it could not deliver at
+	// all, the target refusing the connection say, so the call it answers is known
+	// never to have run. A timeout is not undelivered, since the target may have
+	// received the request before it stopped answering.
+	Undelivered bool `json:"undelivered,omitempty"`
+	// Abandoned marks a client frame with no message, written when the client
+	// left an HTTP exchange before the answer to the request it carried came
+	// back, by closing its connection or the stream the answer was coming on. On
+	// 2026-07-28 that is how a client cancels a request over HTTP, and on earlier
+	// revisions it is a disconnect, which is not a cancellation.
+	Abandoned bool `json:"abandoned,omitempty"`
 	// Truncated marks a frame whose observed copy was cut at the frame-size cap.
 	// The bytes still forwarded to the other side in full; only this copy is short.
 	Truncated bool `json:"truncated,omitempty"`
@@ -124,6 +141,27 @@ type Envelope struct {
 	// recorded them, which is what keeps reading an old log from reporting every
 	// frame in it for a header nobody ever wrote down.
 	TransportHeaders *TransportHeaders `json:"transport_headers,omitempty"`
+	// TraceContext carries the W3C trace context headers of an HTTP request.
+	// OpenTelemetry's HTTP instrumentation propagates a trace in these headers
+	// and never in the JSON-RPC body, so without them a call from an
+	// instrumented client could not join the client's trace. Nil on stdio, on
+	// server frames, and on a request that carried neither header.
+	TraceContext *TraceContext `json:"trace_context,omitempty"`
+	// HTTP2Switch marks the client frame on which a stdio connection became an
+	// HTTP/2 connection: the client sent the 24-byte preface of RFC 9113 section
+	// 3.4 where a JSON-RPC line was due, which is how the 2027-03-30 revision of
+	// MCP starts its framing. Text holds the preface as it was sent. It is the
+	// last envelope of either direction on the protocol channel. The bytes still
+	// pass, as frames mcpsnoop does not decode.
+	HTTP2Switch bool `json:"http2_switch,omitempty"`
+}
+
+// TraceContext is the W3C trace context of one HTTP request, as sent. baggage
+// is left out on purpose: it is application data a client chose to forward,
+// often about its user, and a span needs none of it.
+type TraceContext struct {
+	Traceparent string `json:"traceparent,omitempty"`
+	Tracestate  string `json:"tracestate,omitempty"`
 }
 
 // TransportHeaders are the spec-mandated Streamable HTTP headers of one frame.

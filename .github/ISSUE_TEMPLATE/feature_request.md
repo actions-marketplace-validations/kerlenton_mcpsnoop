@@ -4,11 +4,13 @@ about: Suggest an idea or improvement
 labels: enhancement
 ---
 
-**The problem**
-<!-- What are you trying to do that mcpsnoop makes hard or impossible today? -->
+**What are you trying to do?**
+<!-- Describe a concrete workflow and where it gets difficult. -->
 
-**What you'd like**
-<!-- The behaviour or feature you have in mind. -->
+**What would help?**
+<!-- Show the expected behavior or a sample command and output. -->
 
-**Alternatives you've considered**
-<!-- Optional, other ways you've thought about solving this. -->
+**What have you tried?**
+<!-- Optional. Describe any workaround and its limitations. -->
+
+See [current priorities](https://github.com/kerlenton/mcpsnoop/blob/main/CONTRIBUTING.md#where-help-is-welcome) before starting a larger change.

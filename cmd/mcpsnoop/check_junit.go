@@ -104,6 +104,11 @@ func buildCheckJUnit(summaries []checkSummary, selected map[checkSignal]bool, as
 						reason = why
 					}
 				}
+				if signal == checkLoosened && len(summary.drift.LoosenedNames()) == 0 {
+					if why := summary.loosenedUnverified(); why != "" {
+						reason = why
+					}
+				}
 				testcase.Failure = &checkJUnitFailure{
 					Message: reason,
 					Type:    "mcpsnoop.check." + string(signal),
@@ -160,6 +165,20 @@ func checkSignalFailureReason(sessionID string, signal checkSignal, count int) s
 		singular, plural = "dropped frame", "dropped frames"
 	case checkSchema:
 		singular, plural = "schema finding", "schema findings"
+	case checkDuplicate:
+		singular, plural = "tool call that may have run twice", "tool calls that may have run twice"
+	case checkLoosened:
+		singular, plural = "tool whose annotations loosened since the baseline", "tools whose annotations loosened since the baseline"
+	case checkAnnotations:
+		singular, plural = "annotation finding", "annotation findings"
+	case checkInstruction:
+		singular, plural = "description that instructs the model", "descriptions that instruct the model"
+	case checkInjection:
+		singular, plural = "frame carrying text addressed to the model", "frames carrying text addressed to the model"
+	case checkDeadline:
+		singular, plural = "call past a client's limit", "calls past a client's limit"
+	case checkRevision:
+		singular, plural = "discovery answer without the current revision", "discovery answers without the current revision"
 	default:
 		singular, plural = "signal", "signals"
 	}

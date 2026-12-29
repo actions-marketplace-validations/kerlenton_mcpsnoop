@@ -102,6 +102,16 @@ expect "a finding nobody gated on passes" passed true 0
 run "$root/clean.jsonl" MCPSNOOP_UPLOAD=false
 expect "upload can be turned off without changing the verdict" passed false 0
 
+# One capture per server is what an agent run with several of them leaves, so
+# session may name a directory, and any one capture in it failing fails the job.
+mkdir -p "$root/captures"
+cp "$root/clean.jsonl" "$root/captures/a.jsonl"
+run "$root/captures"
+expect "a directory of clean captures passes" passed true 0
+cp "$root/dirty.jsonl" "$root/captures/b.jsonl"
+run "$root/captures"
+expect "a directory holding one failing capture fails" findings true 1
+
 # Everything below is the same thing said six ways: the check did not happen.
 # None of it may pass, and none of it may be suppressed by fail-on-findings,
 # because a run that could not look has not approved anything.
@@ -122,6 +132,59 @@ for case in \
 	[ -z "$sarif" ] || [ ! -e "$sarif" ] ||
 		bad "$label left a file where the report goes, which the upload would take for one"
 done
+
+# replay. The server under test is mcpsnoop mock serving a capture, which
+# answers the clean recording the way it was recorded, or, serving the dirty
+# one, refuses its call, which is the regression a replay exists to catch.
+run "" MCPSNOOP_REPLAY="$root/clean.jsonl" "MCPSNOOP_SERVER=mcpsnoop mock $root/clean.jsonl"
+expect "a replay that held up checks its capture and passes" passed true 0
+capture="$(sed -n 's/^capture=//p' "$root/out")"
+if [ -s "$capture" ] && grep -q '"direction":"meta"' "$capture"; then
+	ok "and hands back the capture it checked"
+else
+	bad "a passing replay left no capture behind" "capture=$capture" "$(cat "$root/log")"
+fi
+
+run "" MCPSNOOP_REPLAY="$root/clean.jsonl" "MCPSNOOP_SERVER=mcpsnoop mock $root/dirty.jsonl" MCPSNOOP_FAIL_ON=pending
+expect "a replay that regressed fails even when its capture checks clean" findings true 1
+grep -q "regressed" "$root/summary" ||
+	bad "the summary does not say the replay regressed" "$(cat "$root/summary")"
+
+run "" MCPSNOOP_REPLAY="$root/clean.jsonl" "MCPSNOOP_SERVER=mcpsnoop mock $root/dirty.jsonl" MCPSNOOP_FAIL_ON=pending MCPSNOOP_FAIL_ON_FINDINGS=false
+expect "a regression can be reported without failing" findings true 0
+
+# Each of these means nothing was replayed or checked, so each is an error, and
+# none of them may be suppressed.
+replay_refusals=(
+	"session and replay together|MCPSNOOP_SESSION=$root/clean.jsonl|MCPSNOOP_REPLAY=$root/clean.jsonl|MCPSNOOP_SERVER=mcpsnoop mock $root/clean.jsonl"
+	"neither session nor replay|MCPSNOOP_SESSION="
+	"replay without a server|MCPSNOOP_REPLAY=$root/clean.jsonl"
+	"a recording that is not there|MCPSNOOP_REPLAY=$root/no-such-file.jsonl|MCPSNOOP_SERVER=mcpsnoop mock $root/clean.jsonl"
+	"a server with an unbalanced quote|MCPSNOOP_REPLAY=$root/clean.jsonl|MCPSNOOP_SERVER=node 'oops"
+	"a server that does not start|MCPSNOOP_REPLAY=$root/clean.jsonl|MCPSNOOP_SERVER=$root/no-such-server"
+	"replay-args setting --out|MCPSNOOP_REPLAY=$root/clean.jsonl|MCPSNOOP_SERVER=mcpsnoop mock $root/clean.jsonl|MCPSNOOP_REPLAY_ARGS=--out elsewhere.jsonl"
+	"a target nothing listens on|MCPSNOOP_REPLAY=$root/clean.jsonl|MCPSNOOP_TARGET=http://127.0.0.1:1/mcp|MCPSNOOP_REPLAY_ARGS=--start-timeout 300ms"
+)
+for case in "${replay_refusals[@]}"; do
+	IFS='|' read -r -a parts <<<"$case"
+	label="${parts[0]}"
+	run "" "${parts[@]:1}"
+	expect "$label is an error, not a finding" error false 1
+	run "" "${parts[@]:1}" MCPSNOOP_FAIL_ON_FINDINGS=false
+	[ "$gate_code" = 1 ] || bad "$label was suppressed by fail-on-findings" "gate exited $gate_code"
+done
+
+# A credential rides replay-args as a --header, and the step log prints the
+# command line, so the value has to be hidden there.
+run "" MCPSNOOP_REPLAY="$root/clean.jsonl" MCPSNOOP_TARGET=http://127.0.0.1:1/mcp \
+	"MCPSNOOP_REPLAY_ARGS=--start-timeout 300ms --header 'Authorization: Bearer topsecret'"
+if grep -q topsecret "$root/log"; then
+	bad "the step log shows a --header value" "$(cat "$root/log")"
+elif ! grep -q 'Authorization: \*\*\*' "$root/log"; then
+	bad "the step log does not show which header was hidden" "$(cat "$root/log")"
+else
+	ok "a --header value never reaches the step log"
+fi
 
 # The two safeguards, pinned one at a time.
 #

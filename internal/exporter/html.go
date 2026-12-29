@@ -150,19 +150,31 @@ if ((data.elicitations || []).length) {
   block.appendChild(list);
   document.getElementById("summary").after(block);
 }
-if (data.summary?.definitions?.per_tool?.length) {
-  const withFindings = data.summary.definitions.per_tool.filter(t => (t.findings || []).length);
+for (const [title, key] of [["Schema findings", "findings"], ["Annotation findings", "annotation_findings"]]) {
+  const withFindings = (data.summary?.definitions?.per_tool || []).filter(t => (t[key] || []).length);
   if (withFindings.length) {
     const block = document.createElement("div");
-    block.innerHTML = "<div class=\"section-title\">Schema findings</div>";
+    block.innerHTML = "<div class=\"section-title\">" + title + "</div>";
     const list = document.createElement("div");
     list.className = "grid";
     withFindings.forEach(t => {
-      list.innerHTML += "<div class=\"pill\">" + esc(t.name) + "<br><b>" + esc((t.findings || []).join(", ")) + "</b></div>";
+      list.innerHTML += "<div class=\"pill\">" + esc(t.name) + "<br><b>" + esc(t[key].join(", ")) + "</b></div>";
     });
     block.appendChild(list);
     document.querySelector("main").insertBefore(block, document.getElementById("events"));
   }
+}
+if ((data.summary?.duplicates || []).length) {
+  const block = document.createElement("div");
+  block.innerHTML = "<div class=\"section-title\">Repeated calls</div>";
+  const list = document.createElement("div");
+  list.className = "grid";
+  data.summary.duplicates.forEach(d => {
+    list.innerHTML += "<div class=\"pill\">" + esc(d.tool) + "<br><b>frame " + esc(String(d.seq)) + " repeats frame " +
+      esc(String(d.earlier_seq)) + (d.ran_twice ? ", ran twice" : ", may have run twice") + "</b></div>";
+  });
+  block.appendChild(list);
+  document.querySelector("main").insertBefore(block, document.getElementById("events"));
 }
 const calls = data.calls || [];
 const events = data.events || [];

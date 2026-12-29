@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kerlenton/mcpsnoop/internal/jsonwire"
@@ -30,38 +31,150 @@ type HTTPConfig struct {
 	SessionID string
 	// Sink receives observed envelopes (best-effort). If nil, tracing is off.
 	Sink Sink
+
+	// stopGrace is how long the exchanges in flight get once ctx is done, and
+	// then how long their handlers get to notice that what was left was closed.
+	// Zero is httpStopGrace. A test shortens it.
+	stopGrace time.Duration
 }
+
+// httpStopGrace is how long the exchanges in flight get once ctx is done. It
+// was two seconds before it was named, and a stop that has to wait it out
+// waits it out here.
+const httpStopGrace = 2 * time.Second
 
 // RunHTTP runs a reverse proxy in front of an MCP streamable-HTTP server,
 // observing every JSON-RPC frame in both directions (plain JSON responses and
 // text/event-stream SSE) while forwarding traffic transparently. It blocks
-// until ctx is cancelled.
+// until ctx is cancelled, then gives the exchanges in flight two seconds to
+// finish. Whatever is still open at the end of that is closed from this side,
+// the client's connection and the target's, and what a stream so cut had not
+// sent is not recorded. Nothing reaches the sink after RunHTTP returns, and a
+// stream mcpsnoop itself cut is not recorded as the client leaving it.
 func RunHTTP(ctx context.Context, cfg HTTPConfig) error {
+	// The sink is wrapped so the recording can be ended from here. The replay
+	// serves NewHTTPHandler itself and tears its own server down, so it has
+	// nothing to end.
+	recording := &endedSink{Sink: cfg.Sink}
+	if recording.Sink == nil {
+		recording.Sink = NopSink()
+	}
+	cfg.Sink = recording
+	handler, err := NewHTTPHandler(cfg)
+	if err != nil {
+		return err
+	}
+	inFlight := &countedHandler{Handler: handler}
+
+	srv := &http.Server{Addr: cfg.Listen, Handler: inFlight}
+	grace := cfg.stopGrace
+	if grace <= 0 {
+		grace = httpStopGrace
+	}
+	// serving ends when Serve returns for any reason, so the goroutine below
+	// stops waiting on ctx for a listener that never came up.
+	serving := make(chan struct{})
+	shut := make(chan struct{})
+	go func() {
+		defer close(shut)
+		select {
+		case <-ctx.Done():
+		case <-serving:
+			return
+		}
+		// Background, since ctx is already done and the exchanges in flight need
+		// its deadline to be one they can outlive.
+		shutCtx, cancel := context.WithTimeout(context.Background(), grace)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	serveErr := srv.ListenAndServe()
+	close(serving)
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return serveErr
+	}
+	// Serve returns as soon as Shutdown has closed the listener. Shutdown itself
+	// is still holding the door for the exchanges in flight, and that grace is
+	// the whole of it: returning here let the caller close the sink under a
+	// handler that was still recording, and a stream cut by that lost its tail
+	// to a sink that had stopped counting.
+	<-shut
+	// Shutdown gives back with the exchanges done or with its time up, and on
+	// the time up it leaves every connection as it found it. A stream the server
+	// never ends, a subscription or a long call, then outlived RunHTTP on both
+	// sides of the proxy. So what is left is closed from here. Close shuts the
+	// sockets, which cancels what the handlers were waiting on, and they get the
+	// same grace again to finish.
+	recording.stopping.Store(true)
+	_ = srv.Close()
+	inFlight.wait(grace)
+	// With the handlers done or given up on, the recording ends: a frame from
+	// one that outlasted even that does not reach a sink the caller has closed.
+	recording.ended.Store(true)
+	return nil
+}
+
+// countedHandler is the proxy's handler with a count of the handlers running,
+// which http.Server keeps to itself and Close does not wait for.
+type countedHandler struct {
+	http.Handler
+	running sync.WaitGroup
+}
+
+func (h *countedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.running.Add(1)
+	defer h.running.Done()
+	h.Handler.ServeHTTP(w, r)
+}
+
+// wait gives the handlers still running at most patience.
+func (h *countedHandler) wait(patience time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		h.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(patience):
+	}
+}
+
+// endedSink is the sink of one RunHTTP. Once stopping is set, mcpsnoop is
+// closing what is left itself, and a handler that then reports the client
+// leaving is reporting mcpsnoop's own doing. That frame is not passed on: the
+// call it names reads as open when the capture ends, which is what it was.
+// Once ended, nothing reaches the sink.
+type endedSink struct {
+	Sink
+	stopping atomic.Bool
+	ended    atomic.Bool
+}
+
+func (s *endedSink) Emit(e Envelope) {
+	if s.ended.Load() || (e.Abandoned && s.stopping.Load()) {
+		return
+	}
+	s.Sink.Emit(e)
+}
+
+// NewHTTPHandler is the recording reverse proxy RunHTTP serves, for a caller
+// that serves it itself. A session replay over HTTP puts one in front of the
+// server under test on a port of its own, so the capture it leaves is written by
+// the same code that records a live session. cfg.Listen is not used.
+func NewHTTPHandler(cfg HTTPConfig) (http.Handler, error) {
 	if cfg.Target == "" {
-		return errors.New("proxy: empty target")
+		return nil, errors.New("proxy: empty target")
 	}
 	target, err := url.Parse(cfg.Target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sink := cfg.Sink
 	if sink == nil {
 		sink = NopSink()
 	}
-
-	handler := httpProxyHandler(target, newHTTPEmitter(cfg, sink))
-
-	srv := &http.Server{Addr: cfg.Listen, Handler: handler}
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-	}()
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return httpProxyHandler(target, newHTTPEmitter(cfg, sink)), nil
 }
 
 // mcpMethodHeader and mcpNameHeader are the SEP-2243 Streamable HTTP routing
@@ -85,7 +198,16 @@ type route struct {
 	// process carries every client that connects to it, and JSON-RPC id
 	// uniqueness is scoped to the sender rather than to the wire, so two
 	// conforming clients both starting at id 1 collided in one id space.
-	conn      string
+	conn string
+	// exchange numbers the HTTP request this frame belongs to. See
+	// Envelope.Exchange.
+	exchange uint64
+	// undelivered marks the proxy's own 502 for a request that never reached the
+	// target. See Envelope.Undelivered.
+	undelivered bool
+	// abandoned marks the client leaving the exchange before its answer. See
+	// Envelope.Abandoned.
+	abandoned bool
 	truncated bool   // the observed copy was cut at the frame-size cap
 	status    int    // HTTP status of the response carrying this frame
 	challenge string // WWW-Authenticate on that response
@@ -93,6 +215,8 @@ type route struct {
 	// a frame mcpsnoop captured with none is distinguishable from a log written
 	// before it recorded them at all.
 	headers *TransportHeaders
+	// trace is the request's W3C trace context headers, nil when it sent none.
+	trace *TraceContext
 }
 
 // wwwAuthenticateHeader carries the challenge on a 401. It is kept verbatim
@@ -140,10 +264,14 @@ func newHTTPEmitter(cfg HTTPConfig, sink Sink) func(Direction, []byte, route) {
 			MCPParamHeaders:    slices.Clone(r.params),
 			Batch:              r.batch,
 			ConnID:             r.conn,
+			Exchange:           r.exchange,
+			Undelivered:        r.undelivered,
+			Abandoned:          r.abandoned,
 			Truncated:          r.truncated,
 			Status:             r.status,
 			AuthChallenge:      r.challenge,
 			TransportHeaders:   r.headers,
+			TraceContext:       r.trace,
 		}
 		if raw != nil {
 			env.Raw = append([]byte(nil), raw...)
@@ -201,22 +329,54 @@ func mcpParamHeaders(header http.Header) []MCPParamHeader {
 type bodyTap struct {
 	rc     io.ReadCloser
 	cap    int
-	onDone func(observed []byte, truncated bool)
+	onDone func(observed []byte, truncated, complete bool)
 
+	// readMu is held across every read of rc, so Close reading a body nobody has
+	// started on can never run beside a reader. Close only ever tries it, since a
+	// reader can sit in Read for as long as the client takes to send.
+	readMu sync.Mutex
 	// net/http may Close a request body from a goroutine other than the one
-	// reading it (e.g. on cancellation), so the buffer and done flag are guarded.
-	mu   sync.Mutex
-	buf  bytes.Buffer
-	cut  bool
-	done bool
+	// reading it (e.g. on cancellation), so the buffer and flags are guarded.
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	cut     bool
+	done    bool
+	started bool // some read of rc has begun
+	// ended says rc reached its end, after which a read answers EOF itself. The
+	// transport reads a body of known length once more after its last byte, to
+	// check nothing follows, and by then the target may have answered and the
+	// reverse proxy written the answer's header, which is when net/http closes
+	// the request body under its handler. That read then failed, the transport
+	// took the failure for a broken connection and closed it, and an answer
+	// still streaming on it was cut off mid-way.
+	ended bool
 }
 
-func newBodyTap(rc io.ReadCloser, cap int, onDone func([]byte, bool)) *bodyTap {
+func newBodyTap(rc io.ReadCloser, cap int, onDone func(observed []byte, truncated, complete bool)) *bodyTap {
 	return &bodyTap{rc: rc, cap: cap, onDone: onDone}
 }
 
 func (t *bodyTap) Read(p []byte) (int, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	return t.read(p)
+}
+
+// read is Read for a caller already holding readMu.
+func (t *bodyTap) read(p []byte) (int, error) {
+	t.mu.Lock()
+	t.started = true
+	ended := t.ended
+	t.mu.Unlock()
+	if ended {
+		return 0, io.EOF
+	}
 	n, err := t.rc.Read(p)
+	if errors.Is(err, io.EOF) {
+		t.mu.Lock()
+		t.ended = true
+		t.mu.Unlock()
+	}
 	if n > 0 {
 		t.mu.Lock()
 		if room := t.cap - t.buf.Len(); room <= 0 {
@@ -236,9 +396,32 @@ func (t *bodyTap) Read(p []byte) (int, error) {
 }
 
 func (t *bodyTap) Close() error {
+	// A transport that gives up before sending, a target that refused the
+	// connection say, closes the body without reading it. The client still sent
+	// the request, so the copy is read before letting go, as far as the cap, or
+	// the 502 that follows answers a request nobody can see.
+	//
+	// Only a body no read has begun on, and only when no reader holds it. A Close
+	// racing a reader, which net/http does on cancellation, leaves the copy to that
+	// reader. Waiting for it instead could wait as long as the client takes to
+	// send, and reading beside it would split the bytes between the two.
+	if t.readMu.TryLock() {
+		t.mu.Lock()
+		unread := !t.started && !t.done
+		t.mu.Unlock()
+		if unread {
+			_, _ = io.Copy(io.Discard, io.LimitReader(readerFunc(t.read), int64(t.cap)+1))
+		}
+		t.readMu.Unlock()
+	}
 	t.finish()
 	return t.rc.Close()
 }
+
+// readerFunc adapts a read function to io.Reader.
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // finish delivers the observed copy exactly once, on EOF, a read error, or Close,
 // whichever comes first. The snapshot is taken under the lock so it is never read
@@ -253,8 +436,12 @@ func (t *bodyTap) finish() {
 	t.done = true
 	observed := append([]byte(nil), t.buf.Bytes()...)
 	truncated := t.cut
+	// complete says the body ran to its end. One a reader abandoned or lost
+	// midway holds a fragment of whatever frame was being sent, and the caller
+	// decides whether that fragment is a frame anybody was sent.
+	complete := t.ended
 	t.mu.Unlock()
-	t.onDone(observed, truncated)
+	t.onDone(observed, truncated, complete)
 }
 
 // observeBody emits the observed copy of a body. A truncated copy is incomplete,
@@ -343,8 +530,18 @@ func httpProxyHandler(target *url.URL, emit func(Direction, []byte, route)) http
 				// discarded afterwards, so nothing could check the rule it decides.
 				headers: &TransportHeaders{ContentType: resp.Header.Get("Content-Type")},
 			}
+			var st *exchangeState
 			if resp.Request != nil {
 				rt.conn = resp.Request.RemoteAddr
+				rt.exchange = exchangeOf(resp.Request)
+				st = exchangeStateOf(resp.Request)
+			}
+			stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+			if !stream {
+				// A body that is not a stream is the whole answer, or a failure in its
+				// place, so the server is done with the request whatever the client
+				// does with the body.
+				st.answer()
 			}
 			// Defensive fallback. If the target ignored the identity request and
 			// still compressed the body, skip observation rather than push binary
@@ -352,9 +549,29 @@ func httpProxyHandler(target *url.URL, emit func(Direction, []byte, route)) http
 			if enc := resp.Header.Get("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
 				return nil
 			}
-			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-				// Streaming case, tap SSE data frames as bytes flow to the client.
-				resp.Body = newSSETap(resp.Body, maxFrameBytes, func(data []byte, truncated bool) {
+			// The request the proxy sent, whose context ends when the client's does or
+			// when mcpsnoop shuts down, and at no other time. It is how a stream the
+			// client cut is told from one the target lost.
+			outbound := resp.Request
+			clientLeft := func() bool {
+				return outbound != nil && outbound.Context().Err() != nil
+			}
+			if stream {
+				// Streaming case, tap SSE data frames as bytes flow to the client. The
+				// answer is one event among them, and until it passes the request is
+				// still open, which is what the client closing the stream ends.
+				watched := st.watch(emit)
+				tap := newSSETap(resp.Body, maxFrameBytes, func(data []byte, truncated, complete bool) {
+					// An event the client cut off in the middle never reached it as one,
+					// so it is not a frame the server sent. Recorded anyway, the fragment
+					// read as an invalid frame on the protocol channel, which is a
+					// warning, and a warning fails a default check on a session that was
+					// clean. The departure is what describes this exchange, and the
+					// handler records that below. A stream the target lost mid-event is
+					// the server's doing and is recorded as it always was.
+					if !complete && clientLeft() {
+						return
+					}
 					r := rt
 					if truncated {
 						// A cut event is a fragment, so it is emitted whole and flagged
@@ -363,17 +580,26 @@ func httpProxyHandler(target *url.URL, emit func(Direction, []byte, route)) http
 						// json.RawMessage and an invalid one makes the envelope fail to
 						// marshal in the sinks.
 						r.truncated = true
-						emit(ServerToClient, data, r)
+						watched(ServerToClient, data, r)
 						return
 					}
-					emitFrames(emit, ServerToClient, data, r)
+					emitFrames(watched, ServerToClient, data, r)
 				})
+				tap.onCut = st.cut
+				resp.Body = tap
 				return nil
 			}
 			// Plain JSON case. Stream the body through a tap that copies at most
 			// maxFrameBytes for observation, so it is never buffered whole. The body
 			// passes through unchanged, so Content-Length stays correct with no rewrite.
-			resp.Body = newBodyTap(resp.Body, maxFrameBytes, func(observed []byte, truncated bool) {
+			resp.Body = newBodyTap(resp.Body, maxFrameBytes, func(observed []byte, truncated, complete bool) {
+				if !complete && clientLeft() && len(observed) > 0 {
+					// Same as an event above: the client left inside the body, so it
+					// never got this frame. The status still did reach it, and a status
+					// with no message of its own is worth a frame on its own.
+					observeBody(emit, ServerToClient, nil, false, rt)
+					return
+				}
 				observeBody(emit, ServerToClient, observed, truncated, rt)
 			})
 			return nil
@@ -391,15 +617,31 @@ func httpProxyHandler(target *url.URL, emit func(Direction, []byte, route)) http
 			// session, which is the failure mode this whole change exists to avoid.
 			// A deadline is not excluded: a target that timed out did fail.
 			if !errors.Is(err, context.Canceled) {
-				emit(ServerToClient, nil, route{status: http.StatusBadGateway, conn: req.RemoteAddr})
+				// A dial that failed means the request never left mcpsnoop, so the target
+				// cannot have run it. Anything later, a timeout or garbage back, may have
+				// reached it.
+				var dial *net.OpError
+				undelivered := errors.As(err, &dial) && dial.Op == "dial"
+				exchangeStateOf(req).answer()
+				emit(ServerToClient, nil, route{status: http.StatusBadGateway, conn: req.RemoteAddr,
+					exchange: exchangeOf(req), undelivered: undelivered})
 			}
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
 
+	var exchanges atomic.Uint64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Numbered before anything is observed and carried on the context, which the
+		// reverse proxy hands to both the outgoing request and the error handler, so
+		// the request and whatever comes back for it share one number.
+		exchange := exchanges.Add(1)
+		st := &exchangeState{}
+		ctx := context.WithValue(r.Context(), exchangeKey{}, exchange)
+		r = r.WithContext(context.WithValue(ctx, exchangeStateKey{}, st))
 		if r.Body != nil && r.Method == http.MethodPost {
 			rt := route{
+				exchange:        exchange,
 				method:          r.Header.Get(mcpMethodHeader),
 				name:            r.Header.Get(mcpNameHeader),
 				protocolVersion: r.Header.Get(mcpProtocolVersionHeader),
@@ -410,15 +652,122 @@ func httpProxyHandler(target *url.URL, emit func(Direction, []byte, route)) http
 				},
 				params: mcpParamHeaders(r.Header),
 				conn:   r.RemoteAddr,
+				trace:  traceContextOf(r.Header),
 			}
 			// Same streaming tap for the request body, so a large upload is forwarded
-			// without being held in memory whole.
-			r.Body = newBodyTap(r.Body, maxFrameBytes, func(observed []byte, truncated bool) {
-				observeBody(emit, ClientToServer, observed, truncated, rt)
+			// without being held in memory whole. A client that leaves before it has
+			// sent the whole request leaves a fragment that no server read as a
+			// frame, so the fragment is not recorded as one.
+			watched := st.watch(emit)
+			r.Body = newBodyTap(r.Body, maxFrameBytes, func(observed []byte, truncated, complete bool) {
+				if !complete && r.Context().Err() != nil {
+					return
+				}
+				observeBody(watched, ClientToServer, observed, truncated, rt)
 			})
 		}
+		// The request context ends when the client's connection does, and a stream
+		// the client stopped reading ends without the server ending it. Either way
+		// before the answer, the client gave up on the request, which is recorded
+		// since nothing on the wire says so otherwise. Deferred, because a stream
+		// cut short makes the reverse proxy abort the handler with a panic.
+		defer func() {
+			if st.abandoned(r.Context().Err() != nil) {
+				emit(ClientToServer, nil, route{exchange: exchange, conn: r.RemoteAddr, abandoned: true,
+					protocolVersion: r.Header.Get(mcpProtocolVersionHeader)})
+			}
+		}()
 		rp.ServeHTTP(w, r)
 	})
+}
+
+// exchangeState is what one exchange has shown so far, enough to tell a client
+// that gave up on its request from one that was answered and then went away.
+type exchangeState struct {
+	mu       sync.Mutex
+	request  bool // the POST carried a JSON-RPC request
+	answered bool // its answer, or a failure in its place, came back
+	cutShort bool // the stream carrying the answer ended without the server ending it
+}
+
+// exchangeStateKey carries an exchange's state on its request context.
+type exchangeStateKey struct{}
+
+// exchangeStateOf returns the state the handler keeps for r's exchange, nil for
+// a request that never passed through it. Every method takes a nil state.
+func exchangeStateOf(r *http.Request) *exchangeState {
+	st, _ := r.Context().Value(exchangeStateKey{}).(*exchangeState)
+	return st
+}
+
+// watch wraps emit so the exchange learns from each frame it passes whether the
+// client sent a request and whether its answer came back.
+func (st *exchangeState) watch(emit func(Direction, []byte, route)) func(Direction, []byte, route) {
+	if st == nil {
+		return emit
+	}
+	return func(dir Direction, body []byte, rt route) {
+		if msg, ok := ParseRPC(body); ok {
+			st.mu.Lock()
+			switch {
+			case dir == ClientToServer && msg.Method != "" && len(msg.ID) > 0:
+				st.request = true
+			case dir == ServerToClient && msg.IsResponse():
+				st.answered = true
+			}
+			st.mu.Unlock()
+		}
+		emit(dir, body, rt)
+	}
+}
+
+func (st *exchangeState) answer() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.answered = true
+	st.mu.Unlock()
+}
+
+func (st *exchangeState) cut() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.cutShort = true
+	st.mu.Unlock()
+}
+
+// abandoned reports whether the client left before its request was answered.
+func (st *exchangeState) abandoned(clientGone bool) bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.request && !st.answered && (clientGone || st.cutShort)
+}
+
+// traceContextOf reads a request's W3C trace context headers as sent. Both are
+// kept verbatim and judged by whoever reads them, since a proxy that dropped a
+// malformed one would hide the very thing a reader might be chasing.
+func traceContextOf(header http.Header) *TraceContext {
+	tc := TraceContext{Traceparent: header.Get("Traceparent"), Tracestate: strings.Join(header.Values("Tracestate"), ",")}
+	if tc.Traceparent == "" && tc.Tracestate == "" {
+		return nil
+	}
+	return &tc
+}
+
+// exchangeKey carries an exchange's number on its request context.
+type exchangeKey struct{}
+
+// exchangeOf returns the number the handler gave the exchange r belongs to, or
+// zero for a request that never passed through it.
+func exchangeOf(r *http.Request) uint64 {
+	exchange, _ := r.Context().Value(exchangeKey{}).(uint64)
+	return exchange
 }
 
 // emitFrames emits one envelope per JSON-RPC message in body, splitting a batch
@@ -441,8 +790,10 @@ func emitFrames(emit func(Direction, []byte, route), dir Direction, body []byte,
 				// to one operation in it, so unlike the routing headers they ride every
 				// element. Dropping them here would make a batched response the one
 				// place the transport layer went missing again.
+				// The trace context describes the HTTP request, so like the protocol
+				// version it is true of every element the request carried.
 				er := route{batch: true, protocolVersion: rt.protocolVersion, status: rt.status,
-					challenge: rt.challenge, conn: rt.conn}
+					challenge: rt.challenge, conn: rt.conn, exchange: rt.exchange, trace: rt.trace}
 				if i == 0 {
 					er.method, er.name, er.params = rt.method, rt.name, rt.params
 				}
@@ -465,13 +816,17 @@ func emitFrames(emit func(Direction, []byte, route), dir Direction, body []byte,
 type sseTap struct {
 	rc        io.ReadCloser
 	cap       int
-	onData    func([]byte, bool)
+	onData    func(data []byte, truncated, complete bool)
 	lineBuf   bytes.Buffer
 	dataBuf   bytes.Buffer
 	truncated bool
+	// ended says the server ended the stream, and onCut, when set, hears about a
+	// stream closed before that, which is the client or mcpsnoop letting go.
+	ended bool
+	onCut func()
 }
 
-func newSSETap(rc io.ReadCloser, cap int, onData func([]byte, bool)) *sseTap {
+func newSSETap(rc io.ReadCloser, cap int, onData func(data []byte, truncated, complete bool)) *sseTap {
 	return &sseTap{rc: rc, cap: cap, onData: onData}
 }
 
@@ -479,6 +834,9 @@ func (t *sseTap) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
 		t.feed(p[:n])
+	}
+	if errors.Is(err, io.EOF) {
+		t.ended = true
 	}
 	return n, err
 }
@@ -506,7 +864,7 @@ func (t *sseTap) feed(b []byte) {
 func (t *sseTap) line(l []byte) {
 	if len(l) == 0 { // blank line ends an event
 		if t.dataBuf.Len() > 0 {
-			t.onData(append([]byte(nil), t.dataBuf.Bytes()...), t.truncated)
+			t.onData(append([]byte(nil), t.dataBuf.Bytes()...), t.truncated, true)
 			t.dataBuf.Reset()
 			t.truncated = false
 		}
@@ -544,9 +902,14 @@ func (t *sseTap) Close() error {
 		t.lineBuf.Reset()
 	}
 	if t.dataBuf.Len() > 0 {
-		t.onData(append([]byte(nil), t.dataBuf.Bytes()...), t.truncated)
+		// The stream stopped short of the blank line that ends an event, so the
+		// client never dispatched it, whatever cut the stream. complete says so.
+		t.onData(append([]byte(nil), t.dataBuf.Bytes()...), t.truncated, t.ended)
 		t.dataBuf.Reset()
 		t.truncated = false
+	}
+	if !t.ended && t.onCut != nil {
+		t.onCut()
 	}
 	return t.rc.Close()
 }

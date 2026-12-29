@@ -18,6 +18,7 @@ import (
 	"github.com/kerlenton/mcpsnoop/internal/jsonwire"
 	"github.com/kerlenton/mcpsnoop/internal/paths"
 	"github.com/kerlenton/mcpsnoop/internal/store"
+	"github.com/kerlenton/mcpsnoop/internal/wiretext"
 )
 
 func newStatsCmd() *cobra.Command {
@@ -121,8 +122,8 @@ type toolRow struct {
 	Tool     string   `json:"tool"`
 	Calls    int      `json:"calls"`
 	// ToolErrors is result.isError, the tool reporting a failure a model can act
-	// on. ProtocolErrors is a JSON-RPC error, the request or the server being
-	// wrong. FailureRate is both over Calls.
+	// on. ProtocolErrors is a JSON-RPC error or an HTTP failure that answered the
+	// call, the request or the server being wrong. FailureRate is both over Calls.
 	ToolErrors     int     `json:"tool_errors"`
 	ProtocolErrors int     `json:"protocol_errors"`
 	FailureRate    float64 `json:"failure_rate"`
@@ -167,22 +168,20 @@ type rollup struct {
 // returned, where every store it dropped is collectable anyway.
 var afterFold = func() {}
 
-// rollUp folds every selected log into one row per server and tool.
-//
-// One store is resident at a time. A log is loaded, its calls are folded into
-// the running aggregate, and the store is dropped before the next one opens, so
-// peak memory is the largest single capture plus the counters rather than the
-// whole directory.
-func rollUp(dir string, since time.Time, labels []string, limit int) (rollup, error) {
-	logs, counts, err := sessionLogs(dir, since, 0)
+// selectLogs picks the logs a walk over the sessions directory reads, newest
+// first, narrowed to the sessions carrying one of labels and bounded by limit.
+// unreadable counts the logs the label pre-pass could not open, which belong in
+// the caller's skipped total.
+func selectLogs(dir string, since time.Time, labels []string, limit int) (logs []sessionLog, counts logCounts, unreadable int, err error) {
+	logs, counts, err = sessionLogs(dir, since, 0)
 	if err != nil {
-		return rollup{}, err
+		return nil, logCounts{}, 0, err
 	}
 	// A --label of nothing but blanks is not "no filter". The command catches the
 	// case pflag can express as an empty slice; this catches a caller handing in a
 	// slice of blanks directly.
 	if len(labels) > 0 && len(nonBlank(labels)) == 0 {
-		return rollup{}, errBlankLabel
+		return nil, logCounts{}, 0, errBlankLabel
 	}
 	want := make(map[string]struct{}, len(labels))
 	for _, l := range nonBlank(labels) {
@@ -194,7 +193,6 @@ func rollUp(dir string, since time.Time, labels []string, limit int) (rollup, er
 	// mean the newest logs of the selected server rather than the newest logs
 	// overall, which is what somebody asking for both is after: --label x --limit 5
 	// should be five of x, not however many of x happen to be in the newest five.
-	unreadable := 0
 	if len(want) > 0 {
 		kept := logs[:0]
 		for _, log := range logs {
@@ -214,6 +212,20 @@ func rollUp(dir string, since time.Time, labels []string, limit int) (rollup, er
 	}
 	if limit > 0 && len(logs) > limit {
 		logs = logs[:limit]
+	}
+	return logs, counts, unreadable, nil
+}
+
+// rollUp folds every selected log into one row per server and tool.
+//
+// One store is resident at a time. A log is loaded, its calls are folded into
+// the running aggregate, and the store is dropped before the next one opens, so
+// peak memory is the largest single capture plus the counters rather than the
+// whole directory.
+func rollUp(dir string, since time.Time, labels []string, limit int) (rollup, error) {
+	logs, counts, unreadable, err := selectLogs(dir, since, labels, limit)
+	if err != nil {
+		return rollup{}, err
 	}
 
 	roll := rollup{Dir: dir, Total: counts.total, Empty: counts.empty, Skipped: counts.skipped + unreadable}
@@ -299,8 +311,7 @@ func rollUp(dir string, since time.Time, labels []string, limit int) (rollup, er
 // The calls come from the store rather than from the raw JSONL, because the
 // store is what knows a multi round-trip retry continues an operation rather
 // than starting one. Keying on the JSON-RPC id instead would count one logical
-// operation as several and feed its wall clock in more than once, which is the
-// failure docs/2026-07-28-mrtr-breaks-latency.md exists about.
+// operation as several and feed its wall clock in more than once.
 func foldSession(rows map[string]*toolRow, costs map[string]int, st *store.Store, sessionID string, header store.SessionHeader) {
 	command, cwd, _ := st.Command(sessionID)
 	id := serverIdentity{
@@ -397,7 +408,7 @@ func writeStatsText(w io.Writer, roll rollup) error {
 	serverW := len("SERVER")
 	toolW := len("TOOL")
 	for i, row := range roll.Rows {
-		tools[i] = oneLine(row.Tool)
+		tools[i] = wiretext.OneLine(row.Tool)
 		serverW = max(serverW, width(names[i]))
 		toolW = max(toolW, width(tools[i]))
 	}
@@ -462,15 +473,15 @@ func serverNames(rows []toolRow) []string {
 	}
 	out := make([]string, len(rows))
 	for i, row := range rows {
-		name := oneLine(row.Server)
+		name := wiretext.OneLine(row.Server)
 		if len(byLabel[row.Server]) > 1 {
 			switch {
 			case row.CWD != "":
-				name += " (" + oneLine(row.CWD) + ")"
+				name += " (" + wiretext.OneLine(row.CWD) + ")"
 			case row.Endpoint != "":
-				name += " (" + oneLine(row.Endpoint) + ")"
+				name += " (" + wiretext.OneLine(row.Endpoint) + ")"
 			case len(row.Command) > 0:
-				name += " (" + oneLine(strings.Join(row.Command, " ")) + ")"
+				name += " (" + wiretext.OneLine(strings.Join(row.Command, " ")) + ")"
 			}
 		}
 		out[i] = name

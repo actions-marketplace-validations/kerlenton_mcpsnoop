@@ -35,6 +35,12 @@ type CallView struct {
 	LateResult   bool
 	TaskID       string
 	TaskStatus   string
+	// HTTPStatus is the failed HTTP status that settled the call when its response
+	// carried no JSON-RPC answer of its own, a 401 say, and zero otherwise.
+	HTTPStatus int
+	// TraceContext is the W3C trace context headers the request's HTTP POST
+	// carried, nil on stdio and when it carried none.
+	TraceContext *proxy.TraceContext
 }
 
 // Failed reports a protocol error, a tool-level error (result.isError), or any
@@ -86,6 +92,9 @@ type EventView struct {
 	// WWW-Authenticate header.
 	HTTPStatus    int
 	AuthChallenge string
+	// TraceContext is the W3C trace context headers of the HTTP request this
+	// client frame arrived in, nil when it carried none.
+	TraceContext *proxy.TraceContext
 	// RoutingMismatch is true when a routing header (Mcp-Method/Mcp-Name or an
 	// Mcp-Param-* value) or the MCP-Protocol-Version header disagrees with the body,
 	// or a routing header rides a batch, or a required one is missing. It is also
@@ -98,6 +107,18 @@ type EventView struct {
 	// Truncated is true when mcpsnoop capped its own observed copy of a large body.
 	// It is a structured marker, not a protocol warning, so it never fails check.
 	Truncated bool
+	// OutputMismatch is true on a tools/call result that leaves out the
+	// structuredContent its tool's outputSchema promises, or breaks that schema. A
+	// structured handle for the warning that says so.
+	OutputMismatch bool
+	// Abandoned is true on the transport event recorded when the client left an
+	// HTTP exchange before the answer to its request came back.
+	Abandoned bool
+	// HTTP2Switch is true on the invalid frame recorded where the client switched
+	// a stdio connection to HTTP/2. Nothing after it was decoded, so it is the
+	// last frame of either direction on the protocol channel, and Observation
+	// says so.
+	HTTP2Switch bool
 	// Deprecated carries a heads-up when a frame uses a feature deprecated in the
 	// 2026-07-28 MCP release. It is structured like Truncated and never fails check.
 	Deprecated string
@@ -190,7 +211,13 @@ type ToolDefinition struct {
 	Annotations  json.RawMessage
 	Icons        json.RawMessage
 	Findings     []SchemaFinding
-	paramHeaders []paramHeaderBinding
+	// AnnotationFindings is how the tool declares its behaviour, worked out at
+	// ingest beside Findings, where the frame's redaction is still known.
+	AnnotationFindings []AnnotationFindingKind
+	paramHeaders       []paramHeaderBinding
+	// listingRedacted says mcpsnoop's own redaction rewrote the listing this
+	// definition came from, so its outputSchema is not what the server sent.
+	listingRedacted bool
 	// Cost is what advertising this tool weighs, measured once at ingest.
 	Cost ToolCost
 }
@@ -219,19 +246,36 @@ type ToolCost struct {
 	// reading the gap as a bug.
 	DescriptionBytes int
 	SchemaBytes      int
+	// ModelBytes is the same definition reduced to the three fields a client
+	// hands the model: name, description and inputSchema, compacted as one
+	// JSON object on the basis of Bytes. Output schemas, icons, titles,
+	// annotations and _meta are left out, because the four clients measured
+	// for this, Claude Code 2.1.346, Codex 0.177.3, Gemini CLI 0.73.0 and
+	// OpenCode 1.19.6, send none of them to the model. For a server that
+	// advertises nothing else it equals Bytes.
+	ModelBytes int
 	// FindingKinds lists the schema finding kinds detected on this tool, keyed
 	// structurally for export and check rather than by display text.
 	FindingKinds []SchemaFindingKind
+	// AnnotationKinds lists the annotation finding kinds detected on this tool,
+	// the violation included, keyed the same way.
+	AnnotationKinds []AnnotationFindingKind
 }
 
-// ToolListCost is the fixed context cost of a session's advertised tool list,
-// the price paid on every conversation with that server before a single call is
-// made. PerTool is sorted heaviest first, since the question a reader has is
-// which two or three tools account for most of it.
+// ToolListCost is the weight of a session's advertised tool list. Which part
+// of it reaches the model is the client's decision, so both halves are kept:
+// Bytes is everything the server sent, ModelBytes the part the clients
+// measured for it pass on. A client that keeps MCP tools back until the model
+// asks for one sends names alone at first, and then neither figure is what the
+// first request carries. PerTool is sorted heaviest first, since the question
+// a reader has is which two or three tools account for most of it.
 type ToolListCost struct {
-	Tools   int
-	Bytes   int
-	PerTool []ToolCost
+	Tools int
+	Bytes int
+	// ModelBytes sums ToolCost.ModelBytes and follows Complete exactly as
+	// Bytes does.
+	ModelBytes int
+	PerTool    []ToolCost
 	// Complete is false while tools/list is still paginating, or never finished.
 	// Bytes then covers only the pages seen, which makes it a floor rather than
 	// the total, and it must not be presented as one.
@@ -307,6 +351,34 @@ type ToolDrift struct {
 	// not fail a drift-gated run over our own upgrade.
 	Unverified    []ToolDriftKind
 	BaselineError string
+	// Shifts says which way each tool's annotations moved, keyed by the tools
+	// listed under DriftAnnotations. It refines that kind rather than adding to
+	// it, so Count is unchanged and a drift gate fails exactly as before.
+	Shifts map[string]AnnotationShift
+}
+
+// SetShift records which way one tool's annotations moved.
+func (d *ToolDrift) SetShift(tool string, shift AnnotationShift) {
+	if len(shift.Loosened) == 0 && len(shift.Tightened) == 0 {
+		return
+	}
+	if d.Shifts == nil {
+		d.Shifts = make(map[string]AnnotationShift)
+	}
+	d.Shifts[tool] = shift
+}
+
+// LoosenedNames returns the tools whose annotations now claim less risk than the
+// baseline trusted, sorted, or nil for none.
+func (d ToolDrift) LoosenedNames() []string {
+	var names []string
+	for name, shift := range d.Shifts {
+		if len(shift.Loosened) > 0 {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (d ToolDrift) Empty() bool { return d.Count() == 0 && d.BaselineError == "" }
@@ -372,10 +444,11 @@ type ToolStats struct {
 	// the summary it also sorts above one.
 	//
 	// ToolErrors counts result.isError. ProtocolErrors counts everything else that
-	// was an error, which is a JSON-RPC error object and a task that ended failed
-	// without one. It is deliberately the complement rather than its own tally, so
-	// the two always add up to Errors and a failure mode added later lands in it
-	// instead of disappearing from both.
+	// was an error, which is a JSON-RPC error object, a task that ended failed
+	// without one, and an HTTP failure that answered the call, a 401 say. It is
+	// deliberately the complement rather than its own tally, so the two always add
+	// up to Errors and a failure mode added later lands in it instead of
+	// disappearing from both.
 	Errors         int
 	ProtocolErrors int
 	ToolErrors     int
@@ -420,7 +493,7 @@ type SessionToolSummary struct {
 }
 
 // view builds the snapshot for an event. Caller holds at least the read lock.
-func (e *event) view(_ *session) EventView {
+func (e *event) view(sess *session) EventView {
 	v := EventView{
 		Seq:                e.seq,
 		TS:                 e.ts,
@@ -437,8 +510,12 @@ func (e *event) view(_ *session) EventView {
 		MCPParamHeaders:    slices.Clone(e.mcpParamHeaders),
 		HTTPStatus:         e.status,
 		AuthChallenge:      e.authChallenge,
+		TraceContext:       e.traceContext,
 		RoutingMismatch:    e.mismatch,
 		Truncated:          e.truncated,
+		OutputMismatch:     e.outputMismatch,
+		Abandoned:          e.abandoned,
+		HTTP2Switch:        e.http2Switch,
 		Deprecated:         e.deprecated,
 		CacheHint:          e.cacheHint,
 		CacheStaleRefetch:  e.cacheStaleRefetch,
@@ -453,12 +530,28 @@ func (e *event) view(_ *session) EventView {
 	if e.call != nil {
 		cv := e.call.view()
 		v.Call = &cv
+		// Judged when the frame is read rather than when it arrived, since whether a
+		// repeat may have done the work twice depends on answers that come after it.
+		if e.kind == EventRequest && e.call.retryOf != nil && e.call.requestSeq == e.seq && sess != nil {
+			if d, ok := sess.duplicateOf(e.call); ok {
+				v.Observation = joinObservations(v.Observation, d.Observation())
+			}
+		}
 	}
 	if e.taskCall != nil {
 		cv := e.taskCall.view()
 		v.TaskCall = &cv
 	}
 	return v
+}
+
+// joinObservations puts a second observation after the first, the way warnings
+// are joined.
+func joinObservations(first, second string) string {
+	if first == "" {
+		return second
+	}
+	return first + "; " + second
 }
 
 func (c *call) view() CallView {
@@ -482,6 +575,8 @@ func (c *call) view() CallView {
 		LateResult:   c.lateResult,
 		TaskID:       c.taskID,
 		TaskStatus:   c.taskStatus,
+		HTTPStatus:   c.transportStatus,
+		TraceContext: c.traceContext,
 	}
 }
 
@@ -533,6 +628,8 @@ func (s *Store) ToolDefinitions(sessionID string) ([]ToolDefinition, bool) {
 		definition.Annotations = append(json.RawMessage(nil), definition.Annotations...)
 		definition.Icons = append(json.RawMessage(nil), definition.Icons...)
 		definition.Findings = slices.Clone(definition.Findings)
+		definition.AnnotationFindings = slices.Clone(definition.AnnotationFindings)
+		definition.Cost = cloneToolCost(definition.Cost)
 		definitions = append(definitions, definition)
 	}
 	return definitions, true
@@ -561,7 +658,8 @@ func (s *Store) ToolCosts(sessionID string) (ToolListCost, bool) {
 	for _, name := range sess.advertisedTools {
 		definition := sess.toolDefinitions[name]
 		cost.Bytes += definition.Cost.Bytes
-		cost.PerTool = append(cost.PerTool, definition.Cost)
+		cost.ModelBytes += definition.Cost.ModelBytes
+		cost.PerTool = append(cost.PerTool, cloneToolCost(definition.Cost))
 	}
 	// Heaviest first, then by name for a stable order among equals. Alphabetical
 	// would bury the answer, which is which tools the cost is actually in.
@@ -572,6 +670,14 @@ func (s *Store) ToolCosts(sessionID string) (ToolListCost, bool) {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	return cost, true
+}
+
+// cloneToolCost copies a cost's slices, so a reader holding one cannot reach
+// into the definition the store keeps.
+func cloneToolCost(cost ToolCost) ToolCost {
+	cost.FindingKinds = slices.Clone(cost.FindingKinds)
+	cost.AnnotationKinds = slices.Clone(cost.AnnotationKinds)
+	return cost
 }
 
 // SetToolDrift attaches the current baseline comparison to a session.
@@ -658,6 +764,15 @@ func cloneToolDrift(drift ToolDrift) ToolDrift {
 		out.Changes = make(map[ToolDriftKind][]string, len(drift.Changes))
 		for kind, names := range drift.Changes {
 			out.Changes[kind] = slices.Clone(names)
+		}
+	}
+	if drift.Shifts != nil {
+		out.Shifts = make(map[string]AnnotationShift, len(drift.Shifts))
+		for name, shift := range drift.Shifts {
+			out.Shifts[name] = AnnotationShift{
+				Loosened:  slices.Clone(shift.Loosened),
+				Tightened: slices.Clone(shift.Tightened),
+			}
 		}
 	}
 	return out

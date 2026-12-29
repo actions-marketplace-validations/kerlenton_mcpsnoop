@@ -12,6 +12,7 @@ import (
 
 	"github.com/kerlenton/mcpsnoop/internal/paths"
 	"github.com/kerlenton/mcpsnoop/internal/proxy"
+	"github.com/kerlenton/mcpsnoop/internal/store"
 	"github.com/kerlenton/mcpsnoop/internal/toolbaseline"
 )
 
@@ -23,8 +24,19 @@ func TestCheckFailsOnSelectedSessionSignals(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
-	if stdout != "session s1: errors=2 invalid=1 warnings=1 mismatches=0 pending=1 late_results=0 deprecated=0 missing_frames=0 schema_findings=0\ncheck failed: error,invalid,warn\n" {
-		t.Fatalf("stdout = %q", stdout)
+	// The frames behind each failing signal follow the counts, so the log says
+	// what failed rather than only how much.
+	want := "session s1: errors=2 invalid=1 warnings=1 mismatches=0 pending=1 late_results=0 deprecated=0 missing_frames=0 schema_findings=0 annotation_findings=0 duplicates=0 instruction_findings=0 injection_findings=0 deadline_findings=0 revision_findings=0\n" +
+		"errors:\n" +
+		"  frame 2, tools/call missing (id 1) ended in an error: missing (code -32601)\n" +
+		"  frame 4, tools/call broken (id 2) ended in an error: the result is marked isError\n" +
+		"invalid frames:\n" +
+		"  frame 5, frame on the protocol channel is not valid JSON-RPC\n" +
+		"warnings:\n" +
+		"  frame 6, missing jsonrpc=2.0\n" +
+		"check failed: error,invalid,warn\n"
+	if stdout != want {
+		t.Fatalf("stdout = %q, want %q", stdout, want)
 	}
 	if stderr != "" {
 		t.Fatalf("stderr = %q, want empty", stderr)
@@ -68,11 +80,41 @@ func TestCheckFailsOnlyOnSelectedSignals(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1 because the fixture contains an invalid frame", code)
 	}
-	if stdout != "session s1: errors=2 invalid=1 warnings=1 mismatches=0 pending=1 late_results=0 deprecated=0 missing_frames=0 schema_findings=0\ncheck failed: invalid\n" {
-		t.Fatalf("stdout = %q", stdout)
+	// Only the failing signal's frames are listed. The others are counted and
+	// left to the SARIF report.
+	want := "session s1: errors=2 invalid=1 warnings=1 mismatches=0 pending=1 late_results=0 deprecated=0 missing_frames=0 schema_findings=0 annotation_findings=0 duplicates=0 instruction_findings=0 injection_findings=0 deadline_findings=0 revision_findings=0\n" +
+		"invalid frames:\n" +
+		"  frame 5, frame on the protocol channel is not valid JSON-RPC\n" +
+		"check failed: invalid\n"
+	if stdout != want {
+		t.Fatalf("stdout = %q, want %q", stdout, want)
 	}
 	if stderr != "" {
 		t.Fatalf("stderr = %q, want empty", stderr)
+	}
+}
+
+// TestCheckListsAFewFramesAndCountsTheRest. A session can hold thousands of
+// failing frames, and a log that scrolls past them helps nobody, so the text
+// report lists the first ones and says how many more the SARIF report holds. A
+// frame's own text goes through on one line, so a server cannot write past it
+// into the log.
+func TestCheckListsAFewFramesAndCountsTheRest(t *testing.T) {
+	t.Setenv("MCPSNOOP_HOME", t.TempDir())
+	var envelopes []proxy.Envelope
+	for i := range 25 {
+		envelopes = append(envelopes, proxy.Envelope{SessionID: "s1", ServerLabel: "srv", Seq: uint64(i + 1),
+			TS: time.Unix(int64(i+1), 0), Direction: proxy.ServerToClient, Text: "not json-rpc"})
+	}
+	code, stdout, _ := executeCheck(t, []string{"--fail-on", "invalid", "-"}, encodeCheckLog(t, envelopes...))
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if listed := strings.Count(stdout, "\n  frame "); listed != frameFindingsShown {
+		t.Fatalf("listed %d frames, want %d: %s", listed, frameFindingsShown, stdout)
+	}
+	if !strings.Contains(stdout, "  frame 20, frame on the protocol channel is not valid JSON-RPC\n  and 5 more, every one listed by --format sarif\ncheck failed: invalid\n") {
+		t.Fatalf("stdout = %s", stdout)
 	}
 }
 
@@ -83,7 +125,7 @@ func TestCheckIgnoresUnselectedSignals(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
-	if stdout != "session s1: errors=2 invalid=0 warnings=0 mismatches=0 pending=0 late_results=0 deprecated=0 missing_frames=0 schema_findings=0\ncheck passed\n" {
+	if stdout != "session s1: errors=2 invalid=0 warnings=0 mismatches=0 pending=0 late_results=0 deprecated=0 missing_frames=0 schema_findings=0 annotation_findings=0 duplicates=0 instruction_findings=0 injection_findings=0 deadline_findings=0 revision_findings=0\ncheck passed\n" {
 		t.Fatalf("stdout = %q", stdout)
 	}
 	if stderr != "" {
@@ -102,7 +144,7 @@ func TestCheckPassesCleanSessionFromStdin(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
-	if stdout != "session s1: errors=0 invalid=0 warnings=0 mismatches=0 pending=0 late_results=0 deprecated=0 missing_frames=0 schema_findings=0\nrecorded first-seen tool baseline (trusted, not verified)\ncheck passed\n" {
+	if stdout != "session s1: errors=0 invalid=0 warnings=0 mismatches=0 pending=0 late_results=0 deprecated=0 missing_frames=0 schema_findings=0 annotation_findings=0 duplicates=0 instruction_findings=0 injection_findings=0 deadline_findings=0 revision_findings=0\nrecorded first-seen tool baseline (trusted, not verified)\ncheck passed\n" {
 		t.Fatalf("stdout = %q", stdout)
 	}
 	if stderr != "" {
@@ -121,8 +163,8 @@ func TestCheckWritesJUnitGolden(t *testing.T) {
 		t.Fatalf("exit = %d, want 1", code)
 	}
 	const want = `<?xml version="1.0" encoding="UTF-8"?>
-<testsuites name="mcpsnoop check" tests="11" failures="3" errors="0" skipped="0" time="0">
-  <testsuite name="s1" tests="11" failures="3" errors="0" skipped="0" time="0">
+<testsuites name="mcpsnoop check" tests="18" failures="3" errors="0" skipped="0" time="0">
+  <testsuite name="s1" tests="18" failures="3" errors="0" skipped="0" time="0">
     <testcase classname="mcpsnoop.check" name="s1/error" time="0">
       <failure message="session s1 has 2 errors" type="mcpsnoop.check.error">session s1 has 2 errors</failure>
     </testcase>
@@ -135,10 +177,17 @@ func TestCheckWritesJUnitGolden(t *testing.T) {
     <testcase classname="mcpsnoop.check" name="s1/mismatch" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/pending" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/late-result" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/duplicate" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/drift" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/loosened" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/deprecated" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/incomplete" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/schema" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/annotations" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/instruction" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/injection" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/deadline" time="0"></testcase>
+    <testcase classname="mcpsnoop.check" name="s1/revision" time="0"></testcase>
     <testcase classname="mcpsnoop.check" name="s1/assertions" time="0"></testcase>
   </testsuite>
 </testsuites>
@@ -159,7 +208,7 @@ func TestCheckJUnitHonorsFailOn(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 because errors are not selected", code)
 	}
-	for _, want := range []string{`tests="11"`, `failures="0"`, `name="s1/error"`} {
+	for _, want := range []string{`tests="18"`, `failures="0"`, `name="s1/error"`} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("stdout missing %q\n%s", want, stdout)
 		}
@@ -173,14 +222,14 @@ func TestCheckJUnitHonorsFailOn(t *testing.T) {
 }
 
 func TestCheckRejectsUnknownFormat(t *testing.T) {
-	code, stdout, stderr := executeCheck(t, []string{"--format", "json", "-"}, "{}\n")
+	code, stdout, stderr := executeCheck(t, []string{"--format", "yaml", "-"}, "{}\n")
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2", code)
 	}
 	if stdout != "" {
 		t.Fatalf("stdout = %q, want empty", stdout)
 	}
-	if !strings.Contains(stderr, "mcpsnoop check: --format must be text, junit, or sarif") {
+	if !strings.Contains(stderr, "mcpsnoop check: --format must be text, junit, sarif, or json") {
 		t.Fatalf("stderr = %q, want --format error", stderr)
 	}
 }
@@ -641,6 +690,35 @@ func TestCheckJUnitReportsSelectedDeprecatedFeature(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("junit stdout missing %q\n%s", want, stdout)
 		}
+	}
+}
+
+// TestCheckNamesTheHTTP2Switch. A session whose client switched stdio to HTTP/2
+// holds its first request, the switch, and nothing after. The default gate fails
+// on the switch, and the one finding says what happened instead of that some
+// line was not JSON.
+func TestCheckNamesTheHTTP2Switch(t *testing.T) {
+	t.Setenv("MCPSNOOP_HOME", t.TempDir())
+	switchFrame := proxy.Envelope{SessionID: "s1", ServerLabel: "srv", Seq: 2, TS: time.Unix(2, 0), Direction: proxy.ClientToServer,
+		Transport: "stdio", Text: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", HTTP2Switch: true}
+	log := encodeCheckLog(t,
+		checkEnvelope(1, proxy.ClientToServer, `{"jsonrpc":"2.0","id":1,"method":"server/discover"}`),
+		switchFrame,
+	)
+
+	code, stdout, stderr := executeCheck(t, []string{"-"}, log)
+	if code != 1 || stderr != "" {
+		t.Fatalf("a capture that ends at the switch must fail the default check: code %d stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "invalid=1") || !strings.Contains(stdout, "check failed: invalid\n") {
+		t.Fatalf("stdout = %q", stdout)
+	}
+	want := "invalid frames:\n  frame 2, " + store.HTTP2SwitchObservation + "\n"
+	if !strings.Contains(stdout, want) {
+		t.Fatalf("stdout has no %q:\n%s", want, stdout)
+	}
+	if strings.Contains(stdout, "not valid JSON-RPC") {
+		t.Fatalf("the switch is reported as a frame that is not JSON:\n%s", stdout)
 	}
 }
 

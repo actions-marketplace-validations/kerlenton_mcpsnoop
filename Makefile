@@ -6,8 +6,10 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 # reused whatever staticcheck was already on PATH while CI installed @latest, so
 # a deprecation a newer release had learned about passed locally and failed in
 # CI. Bump this deliberately rather than discovering it on an unrelated pull
-# request.
-STATICCHECK_VERSION ?= v0.8.0
+# request. A Go point release can still outrun the pin, as Go 1.27.2 did by
+# changing its export data format, which v0.8.0 cannot decode and v0.8.2 can,
+# and the fix then is this bump too.
+STATICCHECK_VERSION ?= v0.8.2
 # Pinned for the same reason, one layer down. CI runners are UTC and a
 # contributor's machine is whatever they live in, so a test that renders a local
 # timestamp passes in one and fails in the other. It has: an inventory test took
@@ -84,6 +86,8 @@ fmt-check:
 # the other way first, and `TAG='v1.0.0; rm -rf /'` sailed past a case pattern
 # that looked strict: a shell glob is not a regex, and its * matches a semicolon
 # and a space as happily as a digit.
+RELEASE_DOCS := README.md docs/CI.md docs/DEBUGGING.md skills/mcpsnoop/SKILL.md
+RELEASE_FILES := $(RELEASE_DOCS) action.yml .claude-plugin/plugin.json plugins/opencode/package.json
 release-prep: export MCPSNOOP_RELEASE_TAG = $(TAG)
 release-prep:
 	@if [ -z "$$MCPSNOOP_RELEASE_TAG" ]; then \
@@ -93,23 +97,31 @@ release-prep:
 		printf 'TAG must be a full release tag such as v0.22.0, got "%s"\n' "$$MCPSNOOP_RELEASE_TAG" >&2; \
 		exit 1; \
 	}
-	@sed -i.bak -E "s|(kerlenton/mcpsnoop@)v[0-9]+\.[0-9]+\.[0-9]+|\1$$MCPSNOOP_RELEASE_TAG|g" README.md
+	@sed -i.bak -E \
+		-e "s|(kerlenton/mcpsnoop@)v[0-9]+\.[0-9]+\.[0-9]+|\1$$MCPSNOOP_RELEASE_TAG|g" \
+		-e "s|(kerlenton/mcpsnoop:)[0-9]+\.[0-9]+\.[0-9]+|\1$${MCPSNOOP_RELEASE_TAG#v}|g" \
+		-e "s|(\"mcpsnoop@)[0-9]+\.[0-9]+\.[0-9]+(\")|\1$${MCPSNOOP_RELEASE_TAG#v}\2|g" \
+		$(RELEASE_DOCS)
 	@sed -i.bak -E "s|(for example )v[0-9]+\.[0-9]+\.[0-9]+|\1$$MCPSNOOP_RELEASE_TAG|" action.yml
-	@rm -f README.md.bak action.yml.bak
+	@sed -i.bak -E "s|(\"version\": \")v?[0-9]+\.[0-9]+\.[0-9]+|\1$${MCPSNOOP_RELEASE_TAG#v}|" .claude-plugin/plugin.json plugins/opencode/package.json
+	@rm -f $(addsuffix .bak,$(RELEASE_FILES))
 	@bash action/tests/docs_test.sh
-	@git --no-pager diff --stat README.md action.yml
+	@git --no-pager diff --stat -- $(RELEASE_FILES)
 
 # The GitHub Action is shell, so the Go gate above cannot see it, and it is the
 # one part of this repository that runs on other people's machines. Its tests
 # drive the real scripts against a stand-in releases page and a stand-in binary,
 # so they need mcpsnoop built but no network. shellcheck is run when it is here,
-# since a contributor working on Go has no reason to have installed it.
+# and so are the tests of the OpenCode plugin, which is JavaScript, since a
+# contributor working on Go has no reason to have installed either.
 action-test: shellcheck-bin
 	@$(GO) build -o "$(CURDIR)/.action-bin/mcpsnoop" ./cmd/mcpsnoop
 	@"$(CURDIR)/.action-bin/shellcheck" action/*.sh action/tests/*.sh
 	@PATH="$(CURDIR)/.action-bin:$$PATH" bash action/tests/install_test.sh
 	@PATH="$(CURDIR)/.action-bin:$$PATH" bash action/tests/check_test.sh
 	@bash action/tests/docs_test.sh
+	@if command -v node >/dev/null 2>&1; then node --test plugins/opencode/index.test.mjs; \
+	else echo "skip: node is not installed, so the tests of the OpenCode plugin did not run"; fi
 	@rm -rf "$(CURDIR)/.action-bin"
 
 # Resolve a shellcheck of exactly SHELLCHECK_VERSION: the one already installed

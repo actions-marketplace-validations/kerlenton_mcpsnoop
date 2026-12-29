@@ -14,6 +14,7 @@ import (
 	"github.com/kerlenton/mcpsnoop/internal/exporter"
 	"github.com/kerlenton/mcpsnoop/internal/jsonwire"
 	"github.com/kerlenton/mcpsnoop/internal/store"
+	"github.com/kerlenton/mcpsnoop/internal/wiretext"
 )
 
 const (
@@ -24,6 +25,11 @@ const (
 type Options struct {
 	DurationThreshold time.Duration
 	DurationRatio     float64
+	// PairByRequestID pairs calls by tool and request id instead of by tool and
+	// arguments. A replay sends every recorded request under its recorded id,
+	// but the arguments of some carry values the server handed out afresh, so
+	// pairing by arguments would leave exactly those calls uncompared.
+	PairByRequestID bool
 }
 
 type Report struct {
@@ -117,9 +123,10 @@ func statusRank(status string) int {
 	switch status {
 	case "error":
 		return 2
-	case "pending", "call_cancelled", "late_result":
-		// A call the client gave up on, and a result that arrived after it did,
-		// both end without the answer the caller wanted. Ranking them with ok made
+	case "pending", "superseded", "call_cancelled", "cancelled", "late_result":
+		// A call the client gave up on, a cancelled task, a call whose id was reused
+		// before it was answered, and a result that arrived after the client gave up
+		// all end without the answer the caller wanted. Ranking them with ok made
 		// a run that went from ok to late_result print the change and still exit 0,
 		// so the line a human reads and the code a CI job reads disagreed.
 		return 1
@@ -142,8 +149,8 @@ func Compare(before, after exporter.SessionExport, opts Options) Report {
 	}
 	report.Tools = CompareToolDefinitions(listedTools(before), listedTools(after))
 
-	beforeCalls := callsBySignature(before)
-	afterCalls := callsBySignature(after)
+	beforeCalls := callsBySignature(before, opts.PairByRequestID)
+	afterCalls := callsBySignature(after, opts.PairByRequestID)
 	var signatures []string
 	for signature := range beforeCalls {
 		if _, ok := afterCalls[signature]; ok {
@@ -193,10 +200,13 @@ func WriteText(w io.Writer, report Report) error {
 		// added later cannot be counted here and then never printed.
 		for _, kind := range store.ToolDriftKinds {
 			for _, name := range report.Tools.Names(kind) {
-				if _, err := fmt.Fprintf(w, "  %s: %s\n", driftLabel(kind), name); err != nil {
+				if _, err := fmt.Fprintf(w, "  %s: %s\n", driftLabel(kind), wiretext.OneLine(name)); err != nil {
 					return err
 				}
 			}
+		}
+		if err := WriteAnnotationShifts(w, report.Tools); err != nil {
+			return err
 		}
 	}
 	if len(report.CallChanges) > 0 {
@@ -205,7 +215,7 @@ func WriteText(w io.Writer, report Report) error {
 		}
 		for _, change := range report.CallChanges {
 			if _, err := fmt.Fprintf(w, "  status changed: %s %s %s -> %s\n",
-				change.ToolName, change.Arguments, change.Before, change.After); err != nil {
+				wiretext.OneLine(change.ToolName), wiretext.OneLine(change.Arguments), change.Before, change.After); err != nil {
 				return err
 			}
 		}
@@ -220,8 +230,36 @@ func WriteText(w io.Writer, report Report) error {
 				direction = "faster"
 			}
 			if _, err := fmt.Fprintf(w, "  %s: %s %s %s -> %s\n",
-				direction, change.ToolName, change.Arguments, change.Before, change.After); err != nil {
+				direction, wiretext.OneLine(change.ToolName), wiretext.OneLine(change.Arguments), change.Before, change.After); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+// WriteAnnotationShifts spells out which way each changed tool's annotations
+// moved, loosening first. "annotations changed" says that something did, and
+// whether a client now trusts the tool more than anyone approved is the part
+// worth reading. Shared by diff and by check, so the two cannot describe the
+// same change two ways.
+func WriteAnnotationShifts(w io.Writer, drift store.ToolDrift) error {
+	names := make([]string, 0, len(drift.Shifts))
+	for name := range drift.Shifts {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, direction := range []string{"loosened", "tightened"} {
+		for _, name := range names {
+			changes := drift.Shifts[name].Tightened
+			if direction == "loosened" {
+				changes = drift.Shifts[name].Loosened
+			}
+			for _, c := range changes {
+				if _, err := fmt.Fprintf(w, "  annotations %s, %s: %s %s → %s\n", direction,
+					wiretext.OneLine(name), c.Hint, wiretext.OneLine(c.From), wiretext.OneLine(c.To)); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -270,7 +308,13 @@ func CompareToolDefinitions(before, after []ToolDefinition, skip ...store.ToolDr
 			return comparableSchema(trusted.OutputSchema) != comparableSchema(observed.OutputSchema)
 		})
 		compare(store.DriftAnnotations, name, func() bool {
-			return comparableAnnotations(trusted.Annotations) != comparableAnnotations(observed.Annotations)
+			if comparableAnnotations(trusted.Annotations) == comparableAnnotations(observed.Annotations) {
+				return false
+			}
+			// Which way it moved is what decides whether a client starts trusting the
+			// tool more than anyone approved, so it rides along with the kind.
+			drift.SetShift(name, store.CompareToolHints(trusted.Annotations, observed.Annotations))
+			return true
 		})
 		compare(store.DriftIcons, name, func() bool {
 			// Order-sensitive on purpose. A consumer that takes the first usable
@@ -403,7 +447,7 @@ type comparableCall struct {
 	duration  *time.Duration
 }
 
-func callsBySignature(session exporter.SessionExport) map[string][]comparableCall {
+func callsBySignature(session exporter.SessionExport, byRequestID bool) map[string][]comparableCall {
 	calls := make(map[string][]comparableCall)
 	for _, call := range session.Calls {
 		if !call.IsTool || call.ToolName == "" {
@@ -411,6 +455,9 @@ func callsBySignature(session exporter.SessionExport) map[string][]comparableCal
 		}
 		arguments := callArguments(call.Params)
 		signature := call.ToolName + "\x00" + arguments
+		if byRequestID {
+			signature = call.ToolName + "\x00" + call.ID
+		}
 		comparable := comparableCall{
 			toolName: call.ToolName, arguments: arguments, status: call.Status,
 		}

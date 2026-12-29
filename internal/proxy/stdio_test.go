@@ -6,16 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
-
-// readerFunc adapts a function to an io.Reader.
-type readerFunc func([]byte) (int, error)
-
-func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // captureSink collects envelopes for assertions.
 type captureSink struct {
@@ -52,7 +48,7 @@ func TestStdioTransparency(t *testing.T) {
 	var out bytes.Buffer
 	sink := &captureSink{}
 
-	code, err := RunStdio(context.Background(), StdioConfig{
+	run, err := RunStdio(context.Background(), StdioConfig{
 		Command:   []string{"cat"},
 		Label:     "test",
 		SessionID: "test-1",
@@ -64,8 +60,8 @@ func TestStdioTransparency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunStdio: %v", err)
 	}
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
+	if run.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0", run.ExitCode)
 	}
 
 	// Passthrough must be byte-identical (cat echoes input to output).
@@ -112,7 +108,7 @@ func TestStdioReportsExitCodeWhenServerExitsWithClientIdle(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		code, err := RunStdio(context.Background(), StdioConfig{
+		run, err := RunStdio(context.Background(), StdioConfig{
 			Command:   []string{"sh", "-c", "exit 3"},
 			SessionID: "exit-test",
 			Sink:      &captureSink{},
@@ -120,7 +116,7 @@ func TestStdioReportsExitCodeWhenServerExitsWithClientIdle(t *testing.T) {
 			Out:       &bytes.Buffer{},
 			Err:       &bytes.Buffer{},
 		})
-		done <- result{code, err}
+		done <- result{run.ExitCode, err}
 	}()
 
 	select {
@@ -133,6 +129,243 @@ func TestStdioReportsExitCodeWhenServerExitsWithClientIdle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunStdio hung waiting on the idle client->server pump")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// TestStdioStopLetsTheServerShutDown cancels the context, which is what SIGTERM
+// and Ctrl-C do to the wrapper. The server gets a SIGTERM and a second to act on
+// it, its own exit code is the one reported, and neither a server that ignores
+// the signal nor a child left holding its pipes keeps the wrapper waiting.
+func TestStdioStopLetsTheServerShutDown(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		script string // prints one line once it is ready to be stopped
+		want   int
+		killed bool // only the kill after the grace ends it
+	}{
+		{name: "exits with its own code", script: `trap "exit 7" TERM; echo ready; while :; do sleep 0.05; done`, want: 7},
+		{name: "exits 0", script: `trap "exit 0" TERM; echo ready; while :; do sleep 0.05; done`, want: 0},
+		{name: "ignores the signal", script: `trap "" TERM; echo ready; while :; do sleep 0.05; done`, want: -1, killed: true},
+		{name: "leaves a child holding the pipes", script: `sleep 30 & echo ready; wait`, want: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocked := make(chan struct{})
+			defer close(blocked) // release the detached pump at test end
+			in := readerFunc(func([]byte) (int, error) { <-blocked; return 0, io.EOF })
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stopped := make(chan time.Time, 1)
+			out := writerFunc(func(p []byte) (int, error) {
+				select {
+				case stopped <- time.Now():
+					cancel()
+				default:
+				}
+				return len(p), nil
+			})
+
+			type result struct {
+				code, unrecorded int
+				err              error
+			}
+			done := make(chan result, 1)
+			go func() {
+				run, err := RunStdio(ctx, StdioConfig{
+					Command:   []string{"sh", "-c", tc.script},
+					SessionID: "stop-test",
+					Sink:      &captureSink{},
+					In:        in,
+					Out:       out,
+					Err:       io.Discard,
+				})
+				done <- result{run.ExitCode, run.Unrecorded, err}
+			}()
+
+			select {
+			case r := <-done:
+				if r.err != nil {
+					t.Fatalf("RunStdio after a stop: %v", r.err)
+				}
+				if r.code != tc.want {
+					t.Fatalf("exit code after a stop = %d, want %d", r.code, tc.want)
+				}
+				if r.unrecorded != 0 {
+					t.Fatalf("%d frame(s) read before the stop were left out of the capture, want 0", r.unrecorded)
+				}
+				if took := time.Since(<-stopped); tc.killed && took < time.Second {
+					t.Fatalf("the server was killed %s after the stop, want at least 1s", took)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("RunStdio still had not returned 10s after the stop")
+			}
+		})
+	}
+}
+
+// TestStdioStopReportsAFrameLeftOutOfTheCapture stops the server while its last
+// stderr line is going out to a writer that will not take it. Nothing can
+// interrupt such a writer and the stop has to stay bounded, so the run ends
+// without the line. The result has to say so, and must not leave the sink to
+// find out later: the caller closes the sink and reads the drop count once, and
+// a frame reaching it after that was lost with the capture reading as whole. A
+// frame the server sent behind the line goes out with a Seq that shows the gap.
+func TestStdioStopReportsAFrameLeftOutOfTheCapture(t *testing.T) {
+	// On TERM the server writes the stderr line, waits for a word from the
+	// client, answers on stdout and exits 0. The word is sent only once the line
+	// is stuck in the writer, so the answer takes a later place whatever the
+	// scheduling.
+	const script = `trap "echo final >&2; read go; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}'; exit 0" TERM; echo ready; while :; do sleep 0.05; done`
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stuck := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	errW := writerFunc(func(p []byte) (int, error) {
+		once.Do(func() { close(stuck) })
+		<-release
+		return len(p), nil
+	})
+	goAhead := make(chan struct{})
+	blocked := make(chan struct{})
+	defer close(blocked) // release the detached pump at test end
+	sent := false
+	in := readerFunc(func(p []byte) (int, error) {
+		if !sent {
+			<-goAhead
+			sent = true
+			return copy(p, "go\n"), nil
+		}
+		<-blocked
+		return 0, io.EOF
+	})
+	var stoppedAt time.Time
+	var stopOnce sync.Once
+	out := writerFunc(func(p []byte) (int, error) {
+		stopOnce.Do(func() {
+			stoppedAt = time.Now()
+			cancel()
+		})
+		return len(p), nil
+	})
+	var captured bytes.Buffer
+	sink := NewAsyncSink(&captured, 0)
+
+	done := make(chan StdioResult, 1)
+	failed := make(chan error, 1)
+	go func() {
+		run, err := RunStdio(ctx, StdioConfig{
+			Command:   []string{"sh", "-c", script},
+			SessionID: "left-out",
+			Sink:      sink,
+			In:        in,
+			Out:       out,
+			Err:       errW,
+		})
+		done <- run
+		failed <- err
+	}()
+
+	select {
+	case <-stuck:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server's last stderr line never reached the writer")
+	}
+	close(goAhead)
+	var run StdioResult
+	select {
+	case run = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunStdio still had not returned 10s after the stop")
+	}
+	if err := <-failed; err != nil {
+		t.Fatalf("RunStdio after a stop: %v", err)
+	}
+	if run.ExitCode != 0 {
+		t.Fatalf("exit code after a stop = %d, want 0", run.ExitCode)
+	}
+	if run.Unrecorded != 1 {
+		t.Fatalf("Unrecorded = %d, want the 1 frame the stuck writer held", run.Unrecorded)
+	}
+	if took := time.Since(stoppedAt); took < stopGrace {
+		t.Fatalf("RunStdio returned %s after the stop, without giving the stuck pump its grace", took)
+	}
+
+	if n := sink.Dropped(); n != 0 {
+		t.Fatalf("the sink dropped %d envelope(s) before it was closed, want 0", n)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var got []string
+	for line := range strings.Lines(captured.String()) {
+		var env Envelope
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatalf("captured line %q does not decode: %v", line, err)
+		}
+		frame := env.Text
+		if len(env.Raw) > 0 {
+			frame = string(env.Raw)
+		}
+		if env.Direction == DirectionMeta {
+			frame = "" // the session's description, which names this machine
+		}
+		if frame != "" {
+			frame = " " + frame
+		}
+		got = append(got, fmt.Sprintf("%d %s%s", env.Seq, env.Direction, frame))
+	}
+	want := []string{
+		"1 meta",
+		"2 s2c ready",
+		"4 c2s go",
+		`5 s2c {"jsonrpc":"2.0","id":1,"result":{"content":[]}}`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the capture holds\n%s\nwant\n%s\nwith the stderr line's Seq left out", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Nothing marks the end of a pump, so this can catch a late emit but cannot
+	// prove there was none. TestRecorderAbandonEndsTheRecording holds the
+	// recorder to that.
+	close(release)
+	time.Sleep(100 * time.Millisecond)
+	if n := sink.Dropped(); n != 0 {
+		t.Fatalf("the sink was handed %d envelope(s) after it was closed, so the count the caller read was not final", n)
+	}
+}
+
+// TestRecorderAbandonEndsTheRecording holds the recorder to what a stop relies
+// on. abandon emits what was settled behind an outstanding place, leaves a gap
+// where the outstanding place was and says so, and from then on nothing a pump
+// settles reaches the sink, so the drop count a caller reads after closing the
+// sink is final.
+func TestRecorderAbandonEndsTheRecording(t *testing.T) {
+	sink := &captureSink{}
+	rec := newRecorder(sink)
+	outstanding := rec.take()
+	behind := rec.take()
+	rec.fill(behind, &Envelope{Direction: ServerStderr, Text: "behind"})
+	if len(sink.envs) != 0 {
+		t.Fatalf("a frame settled behind an outstanding place was emitted %d time(s), want it to wait", len(sink.envs))
+	}
+
+	if left := rec.abandon(); left != 1 {
+		t.Fatalf("abandon reported %d frame(s) left out, want 1", left)
+	}
+	if len(sink.envs) != 1 || sink.envs[0].Text != "behind" || sink.envs[0].Seq != 2 {
+		t.Fatalf("after abandon the sink holds %+v, want \"behind\" alone at Seq 2, behind the gap", sink.envs)
+	}
+
+	rec.fill(outstanding, &Envelope{Direction: ServerStderr, Text: "late"})
+	rec.fill(rec.take(), &Envelope{Direction: ServerToClient, Text: "later"})
+	if len(sink.envs) != 1 {
+		t.Fatalf("the sink was handed %d envelope(s) after abandon, want none", len(sink.envs)-1)
 	}
 }
 
@@ -159,7 +392,7 @@ func TestStdioNonJSONLine(t *testing.T) {
 
 	var out bytes.Buffer
 	sink := &captureSink{}
-	code, err := RunStdio(context.Background(), StdioConfig{
+	run, err := RunStdio(context.Background(), StdioConfig{
 		Command:   []string{"cat"},
 		Label:     "test",
 		SessionID: "test-nonjson",
@@ -168,8 +401,8 @@ func TestStdioNonJSONLine(t *testing.T) {
 		Out:       &out,
 		Err:       &bytes.Buffer{},
 	})
-	if err != nil || code != 0 {
-		t.Fatalf("RunStdio: err=%v code=%d", err, code)
+	if err != nil || run.ExitCode != 0 {
+		t.Fatalf("RunStdio: err=%v code=%d", err, run.ExitCode)
 	}
 	if out.String() != input {
 		t.Fatalf("passthrough mismatch:\n got: %q\nwant: %q", out.String(), input)
@@ -209,10 +442,10 @@ func TestPumpFramesFlagsTruncated(t *testing.T) {
 	var out bytes.Buffer
 	var truncated bool
 	var observed []byte
-	pumpFrames(strings.NewReader(line), &out, observeCap, func(l []byte, tr bool) {
+	pumpFrames(strings.NewReader(line), &out, observeCap, newRecorder(NopSink()), func(_ place, l []byte, tr bool) {
 		observed = append([]byte(nil), l...)
 		truncated = tr
-	})
+	}, nil, false, nil)
 
 	// Forwarding first: the observer's cap must never reach the data path.
 	if out.String() != line {
@@ -241,10 +474,10 @@ func TestPumpFramesLeavesAWholeLineUnflagged(t *testing.T) {
 	var out bytes.Buffer
 	var truncated bool
 	var observed []byte
-	pumpFrames(strings.NewReader(frame+"\r\n"), &out, maxFrameBytes, func(l []byte, tr bool) {
+	pumpFrames(strings.NewReader(frame+"\r\n"), &out, maxFrameBytes, newRecorder(NopSink()), func(_ place, l []byte, tr bool) {
 		observed = append([]byte(nil), l...)
 		truncated = tr
-	})
+	}, nil, false, nil)
 
 	if truncated {
 		t.Fatal("a line well inside the cap must not be flagged")
@@ -318,7 +551,7 @@ func TestStdioSeqReachesTheSinkInOrder(t *testing.T) {
 	script := `while IFS= read -r line; do printf '%s\n' "$line"; printf 'noise\n' >&2; done`
 
 	sink := &orderedSink{}
-	code, err := RunStdio(context.Background(), StdioConfig{
+	run, err := RunStdio(context.Background(), StdioConfig{
 		Command:   []string{"/bin/sh", "-c", script},
 		Label:     "test",
 		SessionID: "order-1",
@@ -330,8 +563,8 @@ func TestStdioSeqReachesTheSinkInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunStdio: %v", err)
 	}
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
+	if run.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0", run.ExitCode)
 	}
 	if sink.outOfOrder > 0 {
 		t.Fatalf("%d of %d envelopes reached the sink out of Seq order, which the store counts as dropped frames",
@@ -340,6 +573,86 @@ func TestStdioSeqReachesTheSinkInOrder(t *testing.T) {
 	if sink.count < frames {
 		t.Fatalf("only %d envelopes observed, want at least %d", sink.count, frames)
 	}
+}
+
+// TestStdioRecordsALineBeforeTheAnswerToIt. A peer can answer a line the moment
+// it is forwarded, and the pump on the other side then records the answer while
+// the first pump is still on its way to recording the line. Numbered as they
+// were observed, the capture showed a client answering a request it had not yet
+// been sent, and a replay, which plans from that order, sent the answer before
+// the request it answers.
+//
+// The client here answers the server's request from inside the write that
+// delivers it, and holds that write until its answer is recorded, or until it
+// has waited long enough to know the answer is held back, which forces the
+// interleaving rather than hoping for it.
+func TestStdioRecordsALineBeforeTheAnswerToIt(t *testing.T) {
+	const (
+		request = `{"jsonrpc":"2.0","id":"q1","method":"roots/list"}`
+		answer  = `{"jsonrpc":"2.0","id":"q1","result":{"roots":[]}}`
+	)
+	sink := &captureSink{}
+	inR, inW := io.Pipe()
+	client := &answeringClient{sink: sink, in: inW, trigger: request, answer: answer}
+
+	run, err := RunStdio(context.Background(), StdioConfig{
+		Command:   []string{"/bin/sh", "-c", `printf '%s\n' '` + request + `'; IFS= read -r line`},
+		Label:     "test",
+		SessionID: "causal-1",
+		Sink:      sink,
+		In:        inR,
+		Out:       client,
+		Err:       io.Discard,
+	})
+	if err != nil || run.ExitCode != 0 {
+		t.Fatalf("RunStdio: code %d, %v", run.ExitCode, err)
+	}
+	var asked, answered *Envelope
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for i, e := range sink.envs {
+		switch {
+		case e.Direction == ServerToClient && string(e.Raw) == request:
+			asked = &sink.envs[i]
+		case e.Direction == ClientToServer && string(e.Raw) == answer:
+			answered = &sink.envs[i]
+		}
+	}
+	if asked == nil || answered == nil {
+		t.Fatalf("missing frames in %+v", sink.envs)
+	}
+	if asked.Seq >= answered.Seq || answered.TS.Before(asked.TS) {
+		t.Fatalf("the answer was recorded at seq %d, %s, before the request it answers at seq %d, %s",
+			answered.Seq, answered.TS.Format(time.RFC3339Nano), asked.Seq, asked.TS.Format(time.RFC3339Nano))
+	}
+}
+
+// answeringClient is a client that answers a line the moment it arrives.
+type answeringClient struct {
+	sink    *captureSink
+	in      *io.PipeWriter
+	trigger string
+	answer  string
+	buf     bytes.Buffer
+}
+
+func (c *answeringClient) Write(p []byte) (int, error) {
+	c.buf.Write(p)
+	if !strings.Contains(c.buf.String(), c.trigger+"\n") {
+		return len(p), nil
+	}
+	c.buf.Reset()
+	go func() {
+		_, _ = c.in.Write([]byte(c.answer + "\n"))
+		_ = c.in.Close()
+	}()
+	// Held until the answer is recorded, which is the interleaving that inverted
+	// the capture, or until it is plainly being held back for the request.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && len(c.sink.byDir(ClientToServer)) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return len(p), nil
 }
 
 type orderedSink struct {

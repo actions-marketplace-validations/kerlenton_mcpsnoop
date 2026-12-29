@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kerlenton/mcpsnoop/internal/proxy"
+	"github.com/kerlenton/mcpsnoop/internal/wiretext"
 )
 
 // CallState is the lifecycle of a request/response pair.
@@ -34,13 +35,13 @@ const (
 	// Superseded means the request's id was reused by a later in-flight request, so
 	// this one can never be matched to a response. It is no longer pending.
 	Superseded
-	// Cancelled means a notifications/cancelled named this request, so it settled
-	// without the answer the caller wanted. It is no longer pending, and it is not
-	// an error, since the client stopping work on purpose is not something going
-	// wrong. Reachable on stdio only: on Streamable HTTP closing the response
-	// stream is itself the cancellation signal and, in the spec's words, "No
-	// notifications/cancelled message is required or expected", so mcpsnoop never
-	// sees one there.
+	// Cancelled means the client gave up on this request, so it settled without
+	// the answer the caller wanted. It is no longer pending, and it is not an
+	// error, since the client stopping work on purpose is not something going
+	// wrong. A notifications/cancelled names the request, or on Streamable HTTP
+	// under 2026-07-28 the client leaves the exchange that carried it, since there
+	// closing the response stream is itself the cancellation and, in the spec's
+	// words, "No notifications/cancelled message is required or expected".
 	Cancelled
 	// Streaming means a long-lived stream request (subscriptions/listen) whose
 	// response arrives only when the stream ends. It is open but not pending.
@@ -117,6 +118,13 @@ const (
 // even when it carries no body, which is exactly what a 202 acknowledging a
 // notification looks like.
 func httpFailed(status int) bool { return status >= 400 }
+
+// The two statuses a rule below names. The store reads statuses as numbers and
+// has no other use for net/http.
+const (
+	statusBadRequest = 400
+	statusForbidden  = 403
+)
 
 // callKey identifies a request awaiting its response. The response travels in
 // the opposite direction with the same id.
@@ -216,7 +224,35 @@ type call struct {
 	// remembered so completion can close it and a later notification under the
 	// same token is read as reuse rather than a violation.
 	progressToken string
+	// exchange is the HTTP exchange the request arrived on, zero on stdio, and
+	// transportStatus the failed HTTP status that settled the call when the
+	// response carried no JSON-RPC answer of its own, a 401 or a 502 say.
+	// undelivered says that status was mcpsnoop's own, for a request it never
+	// managed to send on.
+	exchange        uint64
+	transportStatus int
+	undelivered     bool
+	// origin says the request carried an Origin header, which is what lets a 403
+	// answering it come with an error that has no id. headersVerified says every
+	// header check mcpsnoop could run on the request ran and found nothing, so a
+	// HeaderMismatch the server answers with is the server's to explain.
+	origin          bool
+	headersVerified bool
+	// traceContext is the W3C trace context the request's HTTP POST carried in
+	// headers, which is where an instrumented HTTP client puts it.
+	traceContext *proxy.TraceContext
+	// signature identifies a tool call by its tool and arguments, empty for any
+	// other call and for one whose arguments cannot be compared. retryOf is the
+	// identical earlier call whose outcome the client could not yet know when it
+	// sent this one, and retryAfterCancel says the client had cancelled it.
+	signature        string
+	retryOf          *call
+	retryAfterCancel bool
 }
+
+// HTTP2SwitchObservation is written on the frame where the client switched a
+// stdio connection to HTTP/2. The stream and the reports read the same sentence.
+const HTTP2SwitchObservation = "the client switched the connection to HTTP/2 here, the framing of MCP revision 2027-03-30; mcpsnoop forwards it but does not decode it, so the capture ends at this frame"
 
 // event is the mutable internal timeline entry.
 type event struct {
@@ -238,8 +274,12 @@ type event struct {
 	transport          string // the channel this frame was observed on (proxy.TransportHTTP, …)
 	status             int    // HTTP status of the response this frame arrived on (zero on stdio)
 	authChallenge      string // WWW-Authenticate on that response
+	traceContext       *proxy.TraceContext
 	mismatch           bool   // a routing header disagrees with the body (structured flag for warning)
 	truncated          bool   // the observed copy was capped at the frame-size limit
+	outputMismatch     bool   // a tool result breaks its own outputSchema (structured flag for warning)
+	abandoned          bool   // the client left the exchange before its answer came back
+	http2Switch        bool   // the client switched a stdio connection to HTTP/2 here, and nothing after it was decoded
 	deprecated         string // a deprecated MCP feature was used (structured, not a protocol warning)
 	cacheHint          CacheHint
 	cacheStaleRefetch  string // client re-fetched inside a declared ttlMs window (structured, not a protocol warning)
@@ -286,11 +326,14 @@ type capabilities struct {
 
 // session aggregates everything observed for one proxied server instance.
 type session struct {
-	id    string
-	label string
-	first time.Time
-	last  time.Time
-	caps  capabilities
+	// outputValidators holds each called tool's compiled outputSchema. See
+	// outputSchemaWarning.
+	outputValidators map[string]*outputValidator
+	id               string
+	label            string
+	first            time.Time
+	last             time.Time
+	caps             capabilities
 
 	advertisedTools  []string
 	advertisedSet    map[string]struct{}
@@ -313,6 +356,10 @@ type session struct {
 	// drained the same way as paramHeaderInvalid so a partly paginated listing
 	// still reports the violation on the frame that carried it.
 	schemaRootInvalid []paramHeaderViolation
+	// typeInvalid holds the values of the latest tools/list result whose JSON type
+	// is not the one the specification gives them. Parked and drained the same
+	// way, onto the same frame.
+	typeInvalid []typeViolation
 
 	command []string
 	cwd     string
@@ -333,6 +380,11 @@ type session struct {
 	dropped   int
 	toolStats toolStats
 	tasks     map[string]*call
+	// openAttempts holds, for each tool and its arguments, the latest identical
+	// tool call still waiting on an answer, and retries the calls that repeated
+	// one before it came. See Duplicates.
+	openAttempts map[string]*call
+	retries      []*call
 	// awaiting holds operations that answered with an InputRequiredResult and are
 	// waiting for the client to retry, and retiredExchanges counts the ones the
 	// parking cap dropped. A dropped operation can no longer be linked to, so a
@@ -364,8 +416,14 @@ type session struct {
 	subscriptions map[string]*subscription
 	// stateless records that this session was observed carrying at least one
 	// request declaring 2026-07-28 or later, which is what makes the rules that
-	// revision introduced applicable to the frames around it.
+	// revision introduced applicable to the frames around it. An initialize the
+	// server accepted settles it back, see legacyEra.
 	stateless bool
+	// handshakes holds every revision an initialize response settled on. A legacy
+	// request names no revision of its own, so this is how its rules are known,
+	// and only while it holds exactly one: one proxy can carry clients that
+	// negotiated different revisions, and a request cannot be told apart by them.
+	handshakes map[string]struct{}
 }
 
 // Store is the concurrency-safe collector the hub feeds and the TUI reads.
@@ -501,7 +559,7 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		return EventView{Kind: EventOther} // control frame, not shown in the stream
 	}
 
-	ev := &event{seq: e.Seq, ts: e.TS, dir: e.Direction, raw: e.Raw, text: e.Text, mcpMethod: e.MCPMethod, mcpName: e.MCPName, mcpProtocolVersion: e.MCPProtocolVersion, mcpParamHeaders: sortedMCPParamHeaders(e.MCPParamHeaders), batch: e.Batch, transport: e.Transport, status: e.Status, authChallenge: e.AuthChallenge}
+	ev := &event{seq: e.Seq, ts: e.TS, dir: e.Direction, raw: e.Raw, text: e.Text, mcpMethod: e.MCPMethod, mcpName: e.MCPName, mcpProtocolVersion: e.MCPProtocolVersion, mcpParamHeaders: sortedMCPParamHeaders(e.MCPParamHeaders), batch: e.Batch, transport: e.Transport, status: e.Status, authChallenge: e.AuthChallenge, traceContext: e.TraceContext}
 
 	if e.Direction == proxy.ServerStderr {
 		ev.kind = EventStderr
@@ -528,6 +586,41 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		return ev.view(sess)
 	}
 
+	// The client switched the stdio connection to HTTP/2. The preface is on the
+	// protocol channel and is not JSON-RPC, so the gate counts it with the invalid
+	// frames: a capture that ends there cannot vouch for the session. The sentence
+	// is what tells a reader why one frame did.
+	if e.HTTP2Switch {
+		ev.kind = EventInvalid
+		ev.http2Switch = true
+		ev.observation = HTTP2SwitchObservation
+		s.appendEvent(sess, ev)
+		return ev.view(sess)
+	}
+
+	// The client left an exchange before the answer to its request came back. On
+	// 2026-07-28 the spec has the server treat that as the request's cancellation,
+	// so the call settles as cancelled, which is what happened to it. On an
+	// earlier revision a disconnect "SHOULD NOT be interpreted as the client
+	// cancelling its request", and the call stays open for an answer the server
+	// may still deliver another way.
+	if e.Abandoned {
+		ev.kind = EventTransport
+		ev.abandoned = true
+		if c := sess.exchangeRequest(e.Exchange); c != nil {
+			if atLeastRevision(c.protocolVersion, cancelByClosingFrom) {
+				if sess.closeExchange(c, e.TS) {
+					ev.call = c
+				}
+				ev.observation = "the client closed the stream, which cancels " + describeCall(c)
+			} else {
+				ev.observation = "the client disconnected, which on " + c.protocolVersion + " does not cancel " + describeCall(c)
+			}
+		}
+		s.appendEvent(sess, ev)
+		return ev.view(sess)
+	}
+
 	// A response with a status and no JSON-RPC message of its own. Counting a
 	// failure here toward the session's errors is what lets a default check run
 	// gate on a 401 or a 500; there is no double count, because a failure that
@@ -537,6 +630,7 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		if httpFailed(e.Status) {
 			sess.errors++
 			ev.errored = true
+			sess.failExchange(e.Exchange, e.Status, e.Undelivered, e.TS)
 		}
 		s.appendEvent(sess, ev)
 		return ev.view(sess)
@@ -560,6 +654,7 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 			ev.kind = EventTransport
 			sess.errors++
 			ev.errored = true
+			sess.failExchange(e.Exchange, e.Status, e.Undelivered, e.TS)
 		} else {
 			ev.kind = EventInvalid
 		}
@@ -569,6 +664,32 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		ev.warning = validationWarning(msg)
 		sess.caps.applyResponseMeta(msg.Result)
 		c, matched := sess.completeCall(ev.id, e.Direction, e.ConnID, e.TS, msg, e.Redacted)
+		// An error naming no request still answered the one its exchange carried,
+		// since it came back as the response to that very POST. Left unmatched, the
+		// request stayed in flight for the rest of the capture, and the client
+		// reusing its id afterwards was reported for reusing one in flight.
+		if c == nil && msg.Error != nil && e.Direction == proxy.ServerToClient && idless(msg.ID) {
+			if owner := sess.exchangeRequest(e.Exchange); owner != nil {
+				if httpFailed(e.Status) {
+					// The HTTP failure settles the call the way a bodiless one does, which
+					// keeps a 5xx's attempt open for the duplicate check, since a gateway's
+					// error does not say the call never ran.
+					sess.failExchange(e.Exchange, e.Status, e.Undelivered, e.TS)
+					owner.err = msg.Error
+					c, matched = owner, true
+				} else {
+					c, matched = sess.answerCall(owner, e.TS, msg, e.Redacted)
+				}
+				// Both transports let a server refusing an invalid Origin answer 403 with
+				// an error "that has no id", since it refuses before reading the request.
+				// Anywhere else the id was there to be read, and an error "MUST include
+				// the same ID as the request" it answers. A request whose own id was null
+				// has nothing better to echo.
+				if owner.id != "null" && !(e.Status == statusForbidden && owner.origin) {
+					ev.warning = appendWarning(ev.warning, "error response does not carry the id of the request it answers")
+				}
+			}
+		}
 		ev.call = c
 		if note := responseContentTypeWarning(e.Direction, e.TransportHeaders); note != "" {
 			ev.warning = appendWarning(ev.warning, note)
@@ -604,6 +725,14 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		if note := missingResultTypeWarning(msg, c); note != "" {
 			ev.warning = appendWarning(ev.warning, note)
 		}
+		// Judged on the frame that answered the call, once, since a repeat of the
+		// same answer is not a second result.
+		if matched {
+			if note := sess.outputSchemaWarning(c, msg.Result, e.Redacted); note != "" {
+				ev.warning = appendWarning(ev.warning, note)
+				ev.outputMismatch = true
+			}
+		}
 		// Drained here rather than returned, because applyToolsList runs inside
 		// completeCall. Each name is reported once, on the frame that advertised it.
 		//
@@ -634,6 +763,18 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 					`, and 2026-07-28 requires one whose root type is "object"`)
 		}
 		sess.schemaRootInvalid = nil
+		// The same frame, for the same reason and more so. The official SDK clients
+		// reject the whole listing over one value they cannot read as its type, so a
+		// client built on them sees no tool from this server at all. Each field is
+		// held to its type from the revision that introduced it, so the only session
+		// excused is one known to speak an older revision.
+		version := definitionRevision(sess, c)
+		for _, invalid := range sess.typeInvalid {
+			if version == "" || atLeastRevision(version, invalid.from) {
+				ev.warning = appendWarning(ev.warning, invalid.warning())
+			}
+		}
+		sess.typeInvalid = nil
 		if c != nil {
 			hint, cacheWarnings := sess.recordCacheFromResponse(c, msg.Result, e.TS)
 			if !hint.Empty() {
@@ -672,6 +813,11 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 			if msg.Error != nil {
 				sess.errors++
 				ev.errored = true
+				// An error that names no request, often an id of null beside a 401,
+				// still answered the request its exchange carried.
+				if httpFailed(e.Status) {
+					sess.failExchange(e.Exchange, e.Status, e.Undelivered, e.TS)
+				}
 			}
 		case !matched:
 			ev.warning = appendWarning(ev.warning, "duplicate response for the same id")
@@ -785,9 +931,8 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		}
 		if msg.Method == "notifications/cancelled" {
 			if id, reason := cancelledRequest(msg.Params); id != "" {
-				if note := serverCancelWarning(e.Direction, sess.calls[callKey{
-					dir: opposite(e.Direction), id: id, conn: e.ConnID,
-				}]); note != "" {
+				if note := serverCancelWarning(e.Direction, sess.findCall(opposite(e.Direction), id, e.ConnID,
+					func(c *call) bool { return c.state == Pending || c.state == Streaming })); note != "" {
 					ev.warning = appendWarning(ev.warning, note)
 				}
 				if c := sess.closeStreamingCall(id, e.ConnID, e.TS, reason); c != nil {
@@ -839,7 +984,11 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		default:
 			if ev.mcpMethod != "" && msg.Method != "" && ev.mcpMethod != msg.Method &&
 				!unverifiableAfterRedaction(e.Redacted, ev.mcpMethod, msg.Method) {
-				ev.warning = appendWarning(ev.warning, "routing header Mcp-Method "+ev.mcpMethod+" disagrees with body method "+msg.Method)
+				// Both quoted only when they hold something that does not print as
+				// itself, for the reason on the Mcp-Name check below. An HTTP field
+				// value can carry an escape sequence, and so can a method spelled
+				// with one as a JSON escape.
+				ev.warning = appendWarning(ev.warning, "routing header Mcp-Method "+wiretext.OneLine(ev.mcpMethod)+" disagrees with body method "+wiretext.OneLine(msg.Method))
 				ev.mismatch = true
 			}
 			// Mcp-Name names the target operation (params.name for tools/call and
@@ -880,8 +1029,8 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		if mv := metaProtocolVersion(msg.Params); mv != "" && mv != ev.mcpProtocolVersion &&
 			!unverifiableAfterRedaction(e.Redacted, mv, ev.mcpProtocolVersion) {
 			ev.warning = appendWarning(ev.warning,
-				"MCP-Protocol-Version header "+ev.mcpProtocolVersion+
-					" disagrees with _meta protocolVersion "+mv)
+				"MCP-Protocol-Version header "+wiretext.OneLine(ev.mcpProtocolVersion)+
+					" disagrees with _meta protocolVersion "+wiretext.OneLine(mv))
 			ev.mismatch = true
 		}
 	}
@@ -920,6 +1069,24 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		}
 	}
 
+	// The same header on a legacy session. From 2025-06-18 the client "MUST
+	// include the MCP-Protocol-Version: <protocol-version> HTTP header on all
+	// subsequent requests to the MCP server", meaning every POST after the
+	// handshake, notifications and answers to the server included. A legacy
+	// request names no revision of its own, so the handshake is what says which
+	// rules hold, and only while every handshake in the capture settled on the
+	// same revision. The initialize request itself is the one exempt, since it is
+	// what the header's value comes from.
+	if ev.transport == proxy.TransportHTTP && e.Direction == proxy.ClientToServer && !ev.batch &&
+		(ev.kind == EventRequest || ev.kind == EventNotification || ev.kind == EventResponse) &&
+		msg.Method != "initialize" && ev.mcpProtocolVersion == "" && metaProtocolVersion(msg.Params) == "" {
+		if version := sess.handshakeRevision(); requiresLegacyVersionHeader(version) {
+			ev.warning = appendWarning(ev.warning, "required header MCP-Protocol-Version is missing, and "+
+				version+" requires it on every request after initialization")
+			ev.mismatch = true
+		}
+	}
+
 	// io.modelcontextprotocol/clientCapabilities is REQUIRED in every request's
 	// _meta from 2026-07-28, alongside protocolVersion, and a server MUST reject a
 	// request missing a required field with -32602. Unlike the routing headers this
@@ -944,7 +1111,9 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 		if note := missingProtocolVersionWarning(msg.Params); note != "" {
 			ev.warning = appendWarning(ev.warning, note)
 		}
-		sess.stateless = true
+		if !sess.legacyEra() {
+			sess.stateless = true
+		}
 	}
 
 	if ev.transport == proxy.TransportHTTP && e.Direction == proxy.ClientToServer &&
@@ -954,6 +1123,12 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 			ev.warning = appendWarning(ev.warning, warning)
 			ev.mismatch = true
 		}
+	}
+
+	// Every header check has run by here, so this is where a request learns
+	// whether a HeaderMismatch answering it can be the client's fault.
+	if ev.kind == EventRequest && ev.call != nil && e.Direction == proxy.ClientToServer {
+		ev.call.headersVerified = headersVerified(sess, ev, msg, e.Redacted)
 	}
 
 	if note := deprecatedMethodNote(msg.Method); note != "" {
@@ -980,8 +1155,25 @@ func (s *Store) Ingest(e proxy.Envelope) EventView {
 	// routing one. It remains useful when mcpsnoop never observed the matching
 	// tool definition and therefore could not map an Mcp-Param-{Name} header
 	// back to its argument path.
+	//
+	// But only when mcpsnoop's own checks agree or could not run. When they ran
+	// on every header and found each one consistent, taking the server's word
+	// convicted a client that did what the spec asks, as when it omits the
+	// Mcp-Param header of a null argument, where the server "MUST NOT expect the
+	// header". The rejection is then the server's to explain, and that is said.
 	if msg.Error != nil && msg.Error.Code == ErrorCodeHeaderMismatch {
-		ev.mismatch = true
+		if ev.call != nil && ev.call.headersVerified {
+			ev.warning = appendWarning(ev.warning,
+				"server rejected the request with -32020 HeaderMismatch, but every header on it agrees with the body")
+		} else {
+			ev.mismatch = true
+		}
+		// "When rejecting a request due to header validation failure, servers MUST
+		// return HTTP status 400 Bad Request."
+		if e.Status != 0 && e.Status != statusBadRequest {
+			ev.warning = appendWarning(ev.warning,
+				"a HeaderMismatch rejection must come with HTTP 400, and this one came with "+strconv.Itoa(e.Status))
+		}
 	}
 
 	s.appendEvent(sess, ev)
@@ -1069,6 +1261,14 @@ func (sess *session) dropOldestFrame() int {
 				delete(sess.calls, key)
 			}
 		}
+		sess.forgetAttempt(ev.call)
+	}
+	// A retry is reported by its request frame, so once that frame is gone the
+	// retry goes too. Retries arrive in request order and frames leave oldest
+	// first, so the one leaving is always at the front.
+	if ev.kind == EventRequest && len(sess.retries) > 0 && sess.retries[0] == ev.call {
+		sess.retries[0] = nil
+		sess.retries = sess.retries[1:]
 	}
 	return dropped
 }
@@ -1154,6 +1354,7 @@ func (s *Store) sessionFor(e proxy.Envelope) *session {
 			toolDefinitions: make(map[string]ToolDefinition),
 			calls:           make(map[callKey]*call),
 			tasks:           make(map[string]*call),
+			openAttempts:    make(map[string]*call),
 		}
 		s.sessions[e.SessionID] = sess
 		s.order = append(s.order, e.SessionID)
@@ -1210,14 +1411,64 @@ func (sess *session) openCall(id string, msg proxy.RPCMessage, e proxy.Envelope)
 	if msg.Method == "tools/call" {
 		c.isTool = true
 		c.toolName = toolName(msg.Params)
+		// Arguments mcpsnoop's own redaction rewrote cannot be compared, since two
+		// different secrets read the same once both are the placeholder.
+		if e.Direction == proxy.ClientToServer && !e.Redacted {
+			c.signature = callSignature(c.toolName, msg.Params)
+		}
 	}
 	if isTaskMethod(msg.Method) {
 		c.taskID = taskID(msg.Params)
 	}
 	c.opName = operationName(msg)
 	c.protocolVersion = requestProtocolVersion(msg.Params, e.MCPProtocolVersion)
+	c.exchange = e.Exchange
+	c.origin = e.TransportHeaders != nil && e.TransportHeaders.Origin != ""
+	c.traceContext = e.TraceContext
 	sess.calls[key] = c
+	sess.noteAttempt(c)
 	return c, reused
+}
+
+// failExchange settles the calls an HTTP failure answered. A 401, a 403 or a
+// gateway's 502 carries no JSON-RPC id, so before the proxy numbered exchanges a
+// refused call stayed pending for the rest of the capture and read as a request
+// the server never answered, when the server, or something in front of it, had
+// answered it plainly. The frame that carried the failure already counted the
+// error, so the calls take Failed without counting it again.
+func (sess *session) failExchange(exchange uint64, status int, undelivered bool, ts time.Time) {
+	if exchange == 0 {
+		return
+	}
+	for _, c := range sess.calls {
+		if c.exchange != exchange || c.reqDir != proxy.ClientToServer {
+			continue
+		}
+		switch c.state {
+		case Pending:
+			if c.taskID != "" {
+				continue // answered already, with the handle the task continues under
+			}
+			sess.pending--
+		case Streaming:
+			// A stream the failure stopped from ever opening. It never held a pending
+			// slot, so it gives none back.
+		default:
+			continue
+		}
+		c.state = Failed
+		c.end = ts
+		c.markHop(ts, &c.serverTime)
+		c.transportStatus = status
+		c.undelivered = undelivered
+		c.errored = true
+		// A refusal tells the client the call never ran, and so does a request
+		// mcpsnoop never delivered. A 5xx from something in front of the server does
+		// not, so that attempt is still one a retry can repeat.
+		if status < 500 || undelivered {
+			sess.forgetAttempt(c)
+		}
+	}
 }
 
 func requestCallKey(id string, rawID json.RawMessage, e proxy.Envelope) callKey {
@@ -1228,13 +1479,88 @@ func requestCallKey(id string, rawID json.RawMessage, e proxy.Envelope) callKey 
 	return key
 }
 
+// findCall returns the call a frame names by direction and id. The connection's
+// own key comes first, and on stdio it is the only one there is.
+//
+// On HTTP the frame naming a call can arrive on another connection. A client
+// holding one open for an event stream has to POST its answer to a server
+// request, or its cancellation of its own request, on a second, and over
+// HTTP/1.1 it always does. A JSON-RPC id is scoped to the session, never to a
+// connection, so when the frame's own connection has never carried a call under
+// that id, the one waiting under it on another connection is the one meant.
+//
+// The frame's own connection still wins whenever it has one, in any state, so a
+// duplicate stays a duplicate rather than finding another client's call under
+// the same number, which is the case keying by connection exists for. Two
+// calls waiting elsewhere are two clients whose ids overlap, and guessing
+// between them would pair an answer with the wrong question, so neither is
+// returned. waiting says which calls can still take what the frame brings.
+func (sess *session) findCall(dir proxy.Direction, id, conn string, waiting func(*call) bool) *call {
+	own := sess.calls[callKey{dir: dir, id: id, conn: conn}]
+	if own != nil || conn == "" {
+		return own
+	}
+	var elsewhere *call
+	for key, c := range sess.calls {
+		// key.seq is set only for a request whose own id was null, which nothing
+		// can name.
+		if key.dir != dir || key.id != id || key.seq != 0 || !waiting(c) {
+			continue
+		}
+		if elsewhere != nil && elsewhere != c {
+			return nil
+		}
+		elsewhere = c
+	}
+	return elsewhere
+}
+
+// awaitsAnswer is what a response can settle: a call still waiting, a stream
+// still open, or a cancelled call whose late result has not arrived.
+func awaitsAnswer(c *call) bool {
+	return c.state == Pending || c.state == Streaming || (c.state == Cancelled && !c.lateResult)
+}
+
+// exchangeRequest returns the one request the exchange carried that still
+// awaits an answer, nil on stdio, on an exchange that carried none, and on one
+// that carried several, since a batch gives a frame naming no id more than one
+// possible owner.
+func (sess *session) exchangeRequest(exchange uint64) *call {
+	if exchange == 0 {
+		return nil
+	}
+	var found *call
+	for _, c := range sess.calls {
+		if c.exchange != exchange || c.reqDir != proxy.ClientToServer || !awaitsAnswer(c) {
+			continue
+		}
+		if found != nil && found != c {
+			return nil
+		}
+		found = c
+	}
+	return found
+}
+
+// idless reports whether a response names no request, its id null or absent.
+func idless(id json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(id)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
 // completeCall matches a response to a request. The bool is false for an
 // unmatched response or a duplicate of an already-observed result. Caller holds the lock.
 func (sess *session) completeCall(id string, respDir proxy.Direction, conn string, ts time.Time, msg proxy.RPCMessage, redacted bool) (*call, bool) {
-	c := sess.calls[callKey{dir: opposite(respDir), id: id, conn: conn}]
+	c := sess.findCall(opposite(respDir), id, conn, awaitsAnswer)
 	if c == nil {
 		return nil, false // unmatched response (request missed or before backfill)
 	}
+	return sess.answerCall(c, ts, msg, redacted)
+}
+
+// answerCall settles c with the response msg. It is completeCall once the call
+// is known, which an error naming no id reaches through its exchange instead.
+func (sess *session) answerCall(c *call, ts time.Time, msg proxy.RPCMessage, redacted bool) (*call, bool) {
 	if c.state == Cancelled {
 		if c.lateResult {
 			return c, false
@@ -1311,6 +1637,7 @@ func (sess *session) completeCall(id string, respDir proxy.Direction, conn strin
 			c.taskID = state.TaskID
 			c.taskStatus = state.Status
 			sess.tasks[state.TaskID] = c
+			sess.forgetAttempt(c)
 			return c, true
 		}
 	}
@@ -1333,6 +1660,7 @@ func (sess *session) completeCall(id string, respDir proxy.Direction, conn strin
 	if wasPending {
 		sess.pending--
 	}
+	sess.forgetAttempt(c)
 	sess.applyResponseSideEffects(c, msg, redacted)
 	return c, true
 }
@@ -1345,6 +1673,10 @@ func (sess *session) applyResponseSideEffects(c *call, msg proxy.RPCMessage, red
 	switch c.method {
 	case "initialize":
 		sess.caps.applyResponse(msg.Result)
+		sess.noteHandshake(msg.Result)
+		if sess.legacyEra() {
+			sess.stateless = false
+		}
 	case "server/discover":
 		sess.caps.applyDiscover(msg.Result)
 	case "tools/list":
@@ -1588,10 +1920,15 @@ func (sess *session) applyToolsList(reqParams, result json.RawMessage, redacted 
 	// itself. Decoding straight into a typed slice did neither: it discarded the
 	// whole list on a single bad element and left no handle on what was sent.
 	var r struct {
-		Tools      []json.RawMessage `json:"tools"`
-		NextCursor string            `json:"nextCursor"`
+		Tools []json.RawMessage `json:"tools"`
+		// Raw for the reason the tools are, so a cursor of the wrong type costs the
+		// listing its completeness rather than every tool on the page.
+		NextCursor json.RawMessage `json:"nextCursor"`
 	}
 
+	// Judged before the decode below, which gives up on exactly these, so a
+	// listing no client can read still says why on the frame that carried it.
+	sess.typeInvalid = append(sess.typeInvalid, listingTypeViolations(result)...)
 	if json.Unmarshal(result, &r) != nil {
 		return
 	}
@@ -1605,9 +1942,11 @@ func (sess *session) applyToolsList(reqParams, result json.RawMessage, redacted 
 
 	var invalidParamHeaderTools []paramHeaderViolation
 	var invalidSchemaRootTools []paramHeaderViolation
-	for _, rawTool := range r.Tools {
+	for i, rawTool := range r.Tools {
 		var tool struct {
-			Name string `json:"name"`
+			// Raw, like Description below, so a name of the wrong type is reported
+			// rather than failing the decode and taking the whole entry with it.
+			Name json.RawMessage `json:"name"`
 			// Kept raw, not decoded to a string, because the cost below has to
 			// measure the bytes the server actually spelled. Re-encoding a decoded
 			// string cannot reproduce them in either direction: it would escape a
@@ -1622,7 +1961,13 @@ func (sess *session) applyToolsList(reqParams, result json.RawMessage, redacted 
 			Annotations  json.RawMessage `json:"annotations"`
 			Icons        json.RawMessage `json:"icons"`
 		}
-		if json.Unmarshal(rawTool, &tool) != nil || tool.Name == "" {
+		_ = json.Unmarshal(rawTool, &tool)
+		name, bad := entryTypeViolation(rawTool, tool.Name, i)
+		if bad != nil {
+			sess.typeInvalid = append(sess.typeInvalid, *bad)
+			continue
+		}
+		if name == "" {
 			continue
 		}
 		var description string
@@ -1636,12 +1981,12 @@ func (sess *session) applyToolsList(reqParams, result json.RawMessage, redacted 
 		_ = json.Unmarshal(tool.Description, &description)
 		var title string
 		_ = json.Unmarshal(tool.Title, &title)
-		if _, ok := sess.advertisedSet[tool.Name]; ok {
+		if _, ok := sess.advertisedSet[name]; ok {
 			continue
 		}
 
-		sess.advertisedSet[tool.Name] = struct{}{}
-		sess.advertisedTools = append(sess.advertisedTools, tool.Name)
+		sess.advertisedSet[name] = struct{}{}
+		sess.advertisedTools = append(sess.advertisedTools, name)
 		schema := append(json.RawMessage(nil), tool.InputSchema...)
 		// The validity verdict is reported, not discarded. The spec makes an
 		// x-mcp-header violating its constraints a definition a client MUST reject,
@@ -1658,7 +2003,7 @@ func (sess *session) applyToolsList(reqParams, result json.RawMessage, redacted 
 		paramHeaders, violation := mcpParamHeaderBindings(schema)
 		if violation != "" {
 			invalidParamHeaderTools = append(invalidParamHeaderTools,
-				paramHeaderViolation{tool: tool.Name, reason: violation})
+				paramHeaderViolation{tool: name, reason: violation})
 		}
 
 		// Measured from the raw bytes, not gated on the decoded string being
@@ -1676,31 +2021,54 @@ func (sess *session) applyToolsList(reqParams, result json.RawMessage, redacted 
 			analyzeOutputSchema(tool.OutputSchema, redacted))
 		if reason := schemaRootViolation(schema, redacted); reason != "" {
 			invalidSchemaRootTools = append(invalidSchemaRootTools,
-				paramHeaderViolation{tool: tool.Name, reason: reason})
+				paramHeaderViolation{tool: name, reason: reason})
 		}
+		sess.typeInvalid = append(sess.typeInvalid,
+			definitionTypeViolations(name, tool.Title, tool.Description, tool.Annotations, redacted)...)
 
-		sess.toolDefinitions[tool.Name] = ToolDefinition{
-			Name:         tool.Name,
-			Description:  description,
-			InputSchema:  schema,
-			Title:        title,
-			OutputSchema: append(json.RawMessage(nil), tool.OutputSchema...),
-			Annotations:  append(json.RawMessage(nil), tool.Annotations...),
-			Icons:        append(json.RawMessage(nil), tool.Icons...),
-			Findings:     findings,
-			paramHeaders: paramHeaders,
+		annotationKinds := analyzeAnnotations(tool.Annotations, redacted)
+		sess.toolDefinitions[name] = ToolDefinition{
+			listingRedacted:    redacted,
+			Name:               name,
+			Description:        description,
+			InputSchema:        schema,
+			Title:              title,
+			OutputSchema:       append(json.RawMessage(nil), tool.OutputSchema...),
+			Annotations:        append(json.RawMessage(nil), tool.Annotations...),
+			Icons:              append(json.RawMessage(nil), tool.Icons...),
+			Findings:           findings,
+			AnnotationFindings: annotationKinds,
+			paramHeaders:       paramHeaders,
 			Cost: ToolCost{
-				Name:             tool.Name,
+				Name:             name,
 				Bytes:            compactJSONLen(rawTool),
+				ModelBytes:       modelFacingLen(rawTool),
 				DescriptionBytes: compactJSONLen(tool.Description),
 				SchemaBytes:      compactJSONLen(tool.InputSchema),
 				FindingKinds:     findingKinds(findings),
+				AnnotationKinds:  annotationKinds,
 			},
 		}
 	}
-	sess.toolListComplete = r.NextCursor == ""
+	sess.toolListComplete = lastToolsPage(r.NextCursor)
 	sess.paramHeaderInvalid = append(sess.paramHeaderInvalid, invalidParamHeaderTools...)
 	sess.schemaRootInvalid = append(sess.schemaRootInvalid, invalidSchemaRootTools...)
+}
+
+// lastToolsPage reports whether a tools/list result's nextCursor ends the
+// listing, which absent, null and an empty string all do. Anything else that is
+// not a string was reported as a type violation, and is not taken as the end,
+// since a page the cursor cannot name may still exist and a baseline taken from
+// half a listing would report the other half as removed.
+func lastToolsPage(cursor json.RawMessage) bool {
+	switch jsonKind(cursor) {
+	case 0, 'n':
+		return true
+	case '"':
+		var next string
+		return json.Unmarshal(cursor, &next) == nil && next == ""
+	}
+	return false
 }
 
 // hasListCursor reports whether a tools/list request carries a pagination cursor,
@@ -1726,6 +2094,36 @@ func compactJSONLen(raw json.RawMessage) int {
 	if json.Compact(&buf, raw) != nil {
 		return len(raw) // unparseable, fall back to the bytes as they arrived
 	}
+	return buf.Len()
+}
+
+// modelFacingLen is the tool as the clients measured for it hand it to the
+// model: name, description and inputSchema alone, as one compact JSON object.
+// Each value is compacted from the bytes the server sent, so a description
+// measured here is spelled the way it is in Bytes. An absent field adds
+// nothing, and a definition that cannot be read counts as a whole.
+func modelFacingLen(rawTool json.RawMessage) int {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(rawTool, &fields) != nil {
+		return compactJSONLen(rawTool)
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for _, key := range []string{"name", "description", "inputSchema"} {
+		value := bytes.TrimSpace(fields[key])
+		if len(value) == 0 || bytes.Equal(value, []byte("null")) {
+			continue
+		}
+		if buf.Len() > 1 {
+			buf.WriteByte(',')
+		}
+		buf.WriteString(strconv.Quote(key))
+		buf.WriteByte(':')
+		if json.Compact(&buf, value) != nil {
+			buf.Write(value)
+		}
+	}
+	buf.WriteByte('}')
 	return buf.Len()
 }
 
@@ -2034,7 +2432,7 @@ func cancelledRequest(params json.RawMessage) (string, string) {
 // could not say which of several such requests it meant, and #209 made those
 // deliberately unreachable by id alone.
 func (sess *session) cancelCall(id string, dir proxy.Direction, conn string, ts time.Time, reason string) *call {
-	c := sess.calls[callKey{dir: dir, id: id, conn: conn}]
+	c := sess.findCall(dir, id, conn, func(c *call) bool { return c.state == Pending })
 	if c == nil || c.state != Pending {
 		return nil
 	}
@@ -2055,6 +2453,41 @@ func (sess *session) cancelCall(id string, dir proxy.Direction, conn string, ts 
 	return c
 }
 
+// cancelByClosingFrom is the revision on which a client over Streamable HTTP
+// cancels a request by closing the stream its answer is coming on.
+const cancelByClosingFrom = "2026-07-28"
+
+// closeExchange settles the call whose client closed the stream its answer was
+// coming on, which on cancelByClosingFrom is the request's cancellation. A
+// subscription ends the way closeStreamingCall ends one, and a call whose result
+// handed out a task is left to the task, as cancelCall leaves it.
+// It reports whether the call was settled.
+func (sess *session) closeExchange(c *call, ts time.Time) bool {
+	const reason = "the client closed the stream"
+	switch {
+	case c.state == Streaming:
+		c.end = ts
+		c.markHop(ts, &c.serverTime)
+	case c.state == Pending && c.taskID == "":
+		c.markHop(ts, &c.serverTime)
+		sess.pending--
+	default:
+		return false
+	}
+	c.state = Cancelled
+	c.cancelledAt = ts
+	c.cancelReason = reason
+	return true
+}
+
+// describeCall names a call the way a reader would look for it.
+func describeCall(c *call) string {
+	if c.toolName != "" {
+		return c.method + " " + strconv.Quote(c.toolName) + " (id " + c.id + ")"
+	}
+	return c.method + " (id " + c.id + ")"
+}
+
 // closeStreamingCall settles the long-lived call a notifications/cancelled names.
 // It is only ever reached from that notification, so the outcome is a
 // cancellation rather than a completion, whoever sent it. A server tearing down a
@@ -2066,8 +2499,7 @@ func (sess *session) cancelCall(id string, dir proxy.Direction, conn string, ts 
 // No pending slot is released, because a Streaming call never took one.
 func (sess *session) closeStreamingCall(id, conn string, ts time.Time, reason string) *call {
 	for _, dir := range []proxy.Direction{proxy.ClientToServer, proxy.ServerToClient} {
-		key := callKey{dir: dir, id: id, conn: conn}
-		c := sess.calls[key]
+		c := sess.findCall(dir, id, conn, func(c *call) bool { return c.state == Streaming })
 		if c != nil && c.state == Streaming {
 			c.end = ts
 			c.markHop(ts, &c.serverTime)
@@ -2123,6 +2555,107 @@ func atLeastRevision(version, from string) bool {
 // requiresRoutingHeaders reports whether a protocol version mandates them.
 func requiresRoutingHeaders(version string) bool {
 	return atLeastRevision(version, routingHeadersRequiredFrom)
+}
+
+// versionHeaderRequiredFrom is the revision that told a legacy HTTP client to
+// repeat the negotiated version in a header on every request after the
+// handshake. 2025-03-26 has no such rule.
+const versionHeaderRequiredFrom = "2025-06-18"
+
+// requiresLegacyVersionHeader reports whether a handshake revision holds its
+// requests to that rule. 2026-07-28 has no handshake, and its own rule is
+// judged per request by requiresRoutingHeaders.
+func requiresLegacyVersionHeader(version string) bool {
+	return atLeastRevision(version, versionHeaderRequiredFrom) && !atLeastRevision(version, statelessFrom)
+}
+
+// noteHandshake remembers the revision an initialize response settled on.
+func (sess *session) noteHandshake(result json.RawMessage) {
+	var r struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(result, &r) != nil || r.ProtocolVersion == "" {
+		return
+	}
+	if sess.handshakes == nil {
+		sess.handshakes = make(map[string]struct{})
+	}
+	sess.handshakes[r.ProtocolVersion] = struct{}{}
+}
+
+// legacyEra reports whether an initialize the server accepted settled this pipe
+// on the handshake era.
+//
+// The specification tells a client that speaks both eras to send server/discover
+// first on stdio and to fall back to initialize when the server refuses it. The
+// probe declares 2026-07-28, so the session has carried the revision, but the
+// server declined it, and on the connection that follows a server-initiated
+// request is what 2025-11-25 and earlier ask for. Judging those frames by the
+// revision the server just refused warned on a conforming session, and the
+// warning fails a default check run. A later request may declare 2026-07-28
+// again, which the server refuses on a connection that has shaken hands, so
+// the era holds for the rest of the pipe.
+func (sess *session) legacyEra() bool {
+	version := sess.handshakeRevision()
+	return version != "" && !atLeastRevision(version, statelessFrom)
+}
+
+// handshakeRevision is the one revision every handshake in the session settled
+// on, empty before the first and once two disagree.
+func (sess *session) handshakeRevision() string {
+	if len(sess.handshakes) != 1 {
+		return ""
+	}
+	for version := range sess.handshakes {
+		return version
+	}
+	return ""
+}
+
+// headersVerified reports whether mcpsnoop checked every header a server
+// validates on this request and found nothing wrong, which is what makes a
+// HeaderMismatch answering it the server's mistake rather than the client's.
+// Whatever mcpsnoop could not check leaves the server's word standing: a batch;
+// a frame its redaction rewrote, where some comparisons are skipped; a header
+// value the transport would not let travel unencoded, which a server rejects as
+// invalid and mcpsnoop does not judge; and a tool call whose tool was never
+// listed, so its Mcp-Param headers could not be tied to arguments.
+func headersVerified(sess *session, ev *event, msg proxy.RPCMessage, redacted bool) bool {
+	if ev.transport != proxy.TransportHTTP || ev.batch || ev.mismatch || redacted ||
+		!requiresRoutingHeaders(requestProtocolVersion(msg.Params, ev.mcpProtocolVersion)) {
+		return false
+	}
+	values := []string{ev.mcpMethod, ev.mcpName, ev.mcpProtocolVersion}
+	for _, header := range ev.mcpParamHeaders {
+		values = append(values, header.Value)
+	}
+	for _, value := range values {
+		if !travelsAsSent(value) {
+			return false
+		}
+	}
+	if msg.Method == "tools/call" {
+		var params struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(msg.Params, &params) != nil {
+			return false
+		}
+		if _, listed := sess.toolDefinitions[params.Name]; !listed {
+			return false
+		}
+	}
+	return true
+}
+
+// travelsAsSent reports whether a header value is one the transport lets travel,
+// either as it stands or wrapped in a Base64 sentinel that decodes.
+func travelsAsSent(value string) bool {
+	decoded, ok := proxy.DecodeHeaderValue(value)
+	if !ok {
+		return false
+	}
+	return decoded != value || proxy.EncodeHeaderValue(value) == value
 }
 
 // namedOperationMethods are the three methods whose target Mcp-Name must carry.
